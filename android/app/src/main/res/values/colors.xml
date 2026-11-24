@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 PrimoLab (primolab.dev)
+  Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+  version 3 apply to this file: see the NOTICE file.
+-->
 <resources>
     <color name="bg">#0B0C10</color>
     <color name="bar">#121319</color>

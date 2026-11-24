@@ -1,6 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Shared public types and runtime interfaces for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * This header stays C-compatible because the mining back ends span
  * C and C++ translation units.
@@ -18,6 +23,8 @@ extern "C" {
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include <curl/curl.h>
@@ -26,15 +33,22 @@ extern "C" {
 
 // Version
 #define PACKAGE_NAME "primo-arm-miner"
-#define PACKAGE_VERSION "1.1.0"
+#define PACKAGE_VERSION "1.1.1"
 #define USER_AGENT PACKAGE_NAME "/" PACKAGE_VERSION
+// Author attribution. NOTICE (additional terms under GPLv3 section 7(b))
+// requires every copy and modified version to keep it in --version, --help,
+// the start-up line and the Android About screen.
+#define PRIMO_ATTRIBUTION "Primo ARM Miner by PrimoLab (primolab.dev)"
+#define PRIMO_LEGAL_LINE "Copyright (C) 2026 PrimoLab (primolab.dev). NO WARRANTY. " \
+    "You may redistribute this software under GPL-3.0-or-later with additional terms. " \
+    "See LICENSE for the GPL text and NOTICE for the additional terms."
 
 // Limits
 // MAX_POOLS reserves one slot above the user-configurable count for the
 // hidden dev fee pool (see dev_fee.h).
 #define MAX_USER_POOLS 8
 #define MAX_POOLS (MAX_USER_POOLS + 1)
-#define MAX_THREADS 32
+#define MAX_THREADS 256
 #define MAX_NONCES 2
 #define MAX_PENDING_SUBMITS 256
 #define VERUS_WORK_EXTRA_SIZE 1388
@@ -44,8 +58,8 @@ extern "C" {
 #define VERUS_SOLUTION_NONCE_OFFSET 1332
 #define VERUS_NONCE_TAIL_BYTES 15
 
-#if MAX_THREADS > UINT8_MAX
-#error "MAX_THREADS must fit in work.thread_id"
+#if MAX_THREADS - 1 > UINT8_MAX
+#error "every thread index (0..MAX_THREADS-1) must fit in work.thread_id"
 #endif
 
 // Color codes
@@ -101,6 +115,10 @@ struct work {
     uint8_t valid_nonces;
     uint8_t submit_nonce_id;
     uint8_t thread_id;
+    // Verus: extranonce1 length this work was BUILT with. The submit slices
+    // the header nonce field at this offset; reading the live sctx value
+    // instead would mis-slice in-flight shares after a mining.set_extranonce.
+    uint8_t verus_xnonce1_len;
 
     uint32_t nonces[MAX_NONCES];
     double sharediff[MAX_NONCES];
@@ -139,6 +157,12 @@ struct stratum_job {
     unsigned char ntime[4];
     uint32_t height;
     double diff;
+    /* The pool's own mining.set_target as a scan target (work->target layout:
+     * little-endian words, word 7 most significant), when the pool sent one.
+     * diff is then only its display difficulty. Cleared by a set_difficulty
+     * or a session reset, which fall back to building the target from diff. */
+    uint32_t target[8];
+    int target_set;
     unsigned char solution[VERUS_WORK_SOLUTION_SIZE];
 
     // RandomX (Monero) job fields: raw hashing blob and the expanded 64-bit
@@ -163,6 +187,17 @@ struct pending_submit {
 // Per-pool stratum session state.
 struct stratum_ctx {
     char *url;
+    /* The URL in use before a client.reconnect redirect, while one is in
+     * effect (NULL otherwise): a connect failure returns there. */
+    char *redirect_from;
+    /* Service thread only. A client.reconnect arrived whose target has not
+     * been tried yet: a setup that fails now ended BEFORE the target was
+     * tried (the request came inside the handshake), so it is not reverted. */
+    bool reconnect_untried;
+    /* Consecutive setups ended by a client.reconnect inside the handshake
+     * (a completed setup resets it); past STRATUM_MAX_HANDSHAKE_RECONNECTS
+     * the request is no longer honoured at once: normal retry/failover. */
+    int handshake_reconnects;
     CURL *curl;
     char *curl_url;
     /* CURLOPT_RESOLVE entries from the DNS fallback resolver (see
@@ -174,6 +209,8 @@ struct stratum_ctx {
     char *sockbuf;
 
     double next_diff;
+    uint32_t next_target[8];   /* see stratum_job.target */
+    int next_target_set;
 
     char *session_id;
     size_t xnonce1_size;
@@ -188,6 +225,12 @@ struct stratum_ctx {
      * every login — a reconnect or a switch to a pool without the extension
      * must not inherit the previous pool's mode. */
     int xmr_nicehash;
+    /* RandomX: set while a login request awaits its reply. A "job" pushed in
+     * that window cannot be built yet (the reply decides xmr_nicehash), so it
+     * is held in xmr_prelogin_job and applied once ownership is known — or
+     * dropped if the reply carries its own job. Service thread only. */
+    int xmr_awaiting_login;
+    json_t *xmr_prelogin_job;
     /* TLS session (stratum+ssl://): I/O goes through curl_easy_send/recv on
      * the CONNECT_ONLY handle instead of raw send/recv on the socket. Set
      * from the URL scheme on every connect (stratum_build_curl_url). */
@@ -195,6 +238,9 @@ struct stratum_ctx {
     int srvtime_diff;
     int authenticated;  // Set to 1 after successful authorization
     int reconnect_requested;
+    /* Monotonic second of the last line this client sent (atomic): the idle
+     * keepalive counts from it, like a pool's idle timer does. */
+    time_t last_send_at;
 
     // Thread-safe submit/response correlation
     pthread_mutex_t submit_lock;
@@ -214,6 +260,15 @@ struct pool_infos {
     char short_url[64];
     char user[192];
     char pass[384];
+    /* Addresses for the URL's host, comma-joined for CURLOPT_RESOLVE (IPv6 in
+     * brackets), from the pool's JSON "resolve" list; empty = resolve
+     * normally. The APK resolves on the JVM side (a native subprocess has no
+     * working DNS there) and passes every address, keeping the host name for
+     * SNI and a dead first address from stranding the pool. */
+    char resolve[512];
+    /* The URL "resolve" belongs to (the configured one): a client.reconnect
+     * rewrites url to another host, which must resolve normally. */
+    char resolve_url[512];
 
     struct stratum_ctx stratum;
 
@@ -272,8 +327,63 @@ extern int opt_api_port;
 extern bool opt_api_port_explicit;
 extern int opt_statsavg;
 extern int opt_priority;
+/* Whole seconds on CLOCK_MONOTONIC: for intervals and uptimes, which a wall-
+ * clock step (NTP, a phone's network time) must not stretch, shrink or stop.
+ * Displayed timestamps stay on time(). */
+static inline time_t miner_mono_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+/* The part of a pool URL used as its label (pools[].short_url): after the
+ * scheme, without a user:password@ -- the label is shown by the API, which
+ * can be open to the LAN. One rule for the configured URL and for a
+ * client.reconnect redirect or its revert. */
+static inline const char *pool_url_label(const char *url)
+{
+    const char *label = strstr(url, "://");
+    label = label ? label + 3 : url;
+    for (const char *q = label; *q && *q != '/'; q++)
+        if (*q == '@')
+            label = q + 1;
+    return label;
+}
+/* A pool URL for a log line: the same URL without a user:password@ part
+ * (logs get pasted into chats and issues for help). The result lives until
+ * the end of the full expression: pass pool_url_log(url).s straight to
+ * applog. */
+struct pool_url_log_buf { char s[512]; };
+static inline struct pool_url_log_buf pool_url_log(const char *url)
+{
+    struct pool_url_log_buf out;
+    if (!url) {
+        snprintf(out.s, sizeof(out.s), "?");
+        return out;
+    }
+    const char *scheme_end = strstr(url, "://");
+    const char *authority = scheme_end ? scheme_end + 3 : url;
+    const char *host = pool_url_label(url);
+    snprintf(out.s, sizeof(out.s), "%.*s%s", (int)(authority - url), url, host);
+    return out;
+}
+/* SIGINT handler helper: the second SIGINT exits at once (_exit 130). */
+void miner_force_exit_on_second_sigint(int sig);
+/* CPUs a helper pool (RandomX dataset build) may use: the startup grant and
+ * the CPU selection; never empty. C++ only: in a C file under bionic (gnu11,
+ * no _GNU_SOURCE) cpu_set_t is not defined, which broke the Termux/APK build;
+ * both callers are C++. */
+#ifdef __cplusplus
+void miner_helper_cpus(cpu_set_t *set);
+#endif
+/* --cpu-affinity / --cpu-list: true once either selected CPUs. The selection
+ * itself is a CPU set held in config.cpp, read through these helpers. */
 extern bool opt_affinity_set;
-extern unsigned long opt_affinity_mask;
+bool miner_affinity_selected(int cpu);
+/* Selected CPUs among 0..ncpu-1. */
+int miner_affinity_count_below(int ncpu);
+/* The selection as a kernel-style cpulist ("1-7", "0,2,4-6"). */
+void miner_affinity_format(char *buf, size_t len);
 
 extern struct pool_infos pools[MAX_POOLS];
 extern int num_pools;
@@ -282,6 +392,8 @@ extern struct thr_info *thr_info;
 
 bool miner_should_abort(void);
 void miner_request_abort(void);
+void miner_request_abort_failure(void);
+bool miner_abort_is_failure(void);
 void miner_clear_abort_flag(void);
 void miner_work_generation_reset(void);
 int start_mining(void);
@@ -411,7 +523,7 @@ static inline void stratum_is_verus_protocol_store(struct stratum_ctx *sctx, boo
 }
 
 // Utility functions
-void applog(int prio, const char *fmt, ...);
+void applog(int prio, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // Share-difficulty helper (miner.cpp) used by the scanhash back ends.
 void bn_store_share_difficulty(uint32_t *hash, uint32_t *target, struct work *work, int nonce);
 
@@ -445,6 +557,7 @@ void miner_get_api_snapshot(struct miner_api_snapshot *snapshot);
 // topology lock cpu_topology_refresh() writes under, so callers outside
 // miner.cpp (e.g. api.cpp) don't need direct access to g_cpu_cores/g_num_cpus.
 int miner_topology_max_cpu_freq_mhz(void);
+void miner_log_cpu_topology_debug(void);
 int miner_topology_num_cpus(void);
 uint64_t stratum_work_update_count(void);
 
@@ -464,6 +577,10 @@ int scanhash_sha256d(int thr_id, struct work *work, uint32_t max_hashes, unsigne
 int scanhash_scrypt(int thr_id, struct work *work, uint32_t max_hashes, unsigned long *hashes_done);
 int scanhash_dispatch(int thr_id, struct work *work, uint32_t max_hashes, unsigned long *hashes_done);
 bool verus_init_runtime(void);
+/* Known-answer + cross-entry self-test over every compiled CLHash entry
+ * (src/algorithm/verus_selftest.c). 0 = pass. Gates mining, like the
+ * sha256d/scrypt/RandomX self-tests. */
+int verus_clhash_selftest(void);
 void *miner_thread(void *userdata);
 
 // Algorithm selection. ALGO_RANDOMX is always in the enum (keeps table sizes

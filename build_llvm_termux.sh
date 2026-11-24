@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PrimoLab (primolab.dev)
+# Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+# version 3 apply to this file: see the NOTICE file.
+
 # Build any LLVM/Clang version from source in Termux.
 # Usage: bash build_llvm_termux.sh [VERSION]
 #
@@ -70,12 +75,23 @@ cd "$BUILD_DIR"
 TARBALL="llvm-project-${LLVM_VERSION}.src.tar.xz"
 TARBALL_URL="https://github.com/llvm/llvm-project/releases/download/${LLVM_TAG}/${TARBALL}"
 
+# Same pin as build_clang16_termux.sh: 16.0.6 is pinned, any other version
+# needs LLVM_SHA256 (from a source you trust). Downloaded to .part and renamed
+# only when complete, so an interrupted download is never taken as the tarball.
+LLVM_SHA256_PINNED_16="ce5e71081d17ce9e86d7cbcfa28c4b04b9300f8fb7e78422b1feb6bc52c3028e"
+if [ "$LLVM_VERSION" = 16.0.6 ]; then LLVM_SHA256="${LLVM_SHA256:-$LLVM_SHA256_PINNED_16}"; fi
+[ -n "${LLVM_SHA256:-}" ] || die "no pinned SHA-256 for $TARBALL — set LLVM_SHA256 to its SHA-256 (from a source you trust)"
+
 if [ ! -f "$TARBALL" ]; then
     info "Downloading LLVM ${LLVM_VERSION} source (~100-130 MB)..."
-    wget -O "$TARBALL" "$TARBALL_URL"
+    wget -O "$TARBALL.part" "$TARBALL_URL"
+    mv "$TARBALL.part" "$TARBALL"
 else
     info "Source tarball already present, skipping download"
 fi
+GOT_SHA256=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+[ "$GOT_SHA256" = "$LLVM_SHA256" ] || \
+    die "$TARBALL SHA-256 is $GOT_SHA256, expected $LLVM_SHA256 — delete it to re-download, or check its source"
 
 SOURCE_DIR="${BUILD_DIR}/llvm-project-${LLVM_VERSION}.src"
 if [ ! -d "$SOURCE_DIR" ]; then

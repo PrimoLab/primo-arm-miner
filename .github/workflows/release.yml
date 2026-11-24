@@ -1,10 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PrimoLab (primolab.dev)
+# Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+# version 3 apply to this file: see the NOTICE file.
+
 # Build + release pipeline for primo-arm-miner.
 #
-# Every push to master and every manual dispatch builds and smoke-tests both
-# artifacts; pushing a v* tag additionally attaches them to a GitHub release.
+# DORMANT: GitHub Actions are disabled for this repository, and releases are
+# not built here. The release artifacts (with .sha256 files) are built by a
+# containerized pipeline with the canonical clang-16 toolchain and published
+# at https://primolab.dev/dl/, which is where install.sh downloads from and
+# what it verifies against. Kept as a reference for a self-hosted CI only.
 #
-# Artifacts (canonical unversioned names — install.sh fetches these via the
-# /releases/latest/download/ redirect, no API calls or jq needed):
+# When enabled: every push to master and every manual dispatch builds and
+# smoke-tests both artifacts; pushing a v* tag additionally attaches them to
+# a GitHub release (no .sha256 files are published by this workflow).
+#
+# Artifacts:
 #   primo-arm-miner-linux-arm64.tar.gz    glibc build for arm64 SBCs/servers
 #   primo-arm-miner-android-arm64.tar.gz  Termux/bionic build for phones
 #

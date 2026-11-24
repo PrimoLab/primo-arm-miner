@@ -1,4 +1,7 @@
 /*
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+/*
  * scrypt.h - ARM NEON optimized scrypt for Litecoin mining
  *
  * Based on Colin Percival's scrypt reference implementation
@@ -6,7 +9,7 @@
  * RFC 7914: https://tools.ietf.org/html/rfc7914
  *
  * Copyright 2009 Colin Percival
- * Copyright 2026 primo-arm-miner contributors
+ * Copyright 2026 PrimoLab (primolab.dev)
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without

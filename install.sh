@@ -1,4 +1,9 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PrimoLab (primolab.dev)
+# Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+# version 3 apply to this file: see the NOTICE file.
+
 # primo-arm-miner installer — Linux arm64 SBCs and Termux (Android).
 #
 #   curl -fsSL https://primolab.dev/install.sh | sh
@@ -28,10 +33,16 @@ ARCH="$(uname -m)"
 case "$ARCH" in
     aarch64|arm64) ;;
     armv7*|armv6*)
-        die "32-bit ARM is not supported: primo-arm-miner requires ARMv8 crypto extensions (AES/PMULL/SHA2). A 64-bit OS on an ARMv8 CPU is required." ;;
+        die "32-bit ARM is not supported: primo-arm-miner is a 64-bit ARM (ARMv8) binary. A 64-bit OS on an ARMv8 CPU is required." ;;
     *)
         die "Unsupported architecture '$ARCH' — primo-arm-miner is ARM64-only." ;;
 esac
+# A 64-bit kernel can run a 32-bit userland (e.g. 32-bit Raspberry Pi OS with
+# the default 64-bit kernel): uname says aarch64, but the arm64 binary cannot
+# run there and the install would end in a misleading library error.
+if command -v getconf >/dev/null 2>&1 && [ "$(getconf LONG_BIT 2>/dev/null)" = 32 ]; then
+    die "This is a 32-bit OS on a 64-bit kernel: primo-arm-miner needs a 64-bit (arm64) OS."
+fi
 
 IS_TERMUX=0
 if [ -n "${TERMUX_VERSION:-}" ]; then
@@ -45,7 +56,7 @@ fi
 # Crypto-extension sanity check (warn-only: some kernels hide the Features
 # line for offline cores, and the miner re-checks properly at startup).
 if [ -r /proc/cpuinfo ] && ! grep -iqw aes /proc/cpuinfo; then
-    warn "/proc/cpuinfo does not list the 'aes' feature — if this CPU lacks ARMv8 crypto extensions the miner will refuse to start."
+    warn "/proc/cpuinfo does not list the 'aes' feature: Verus needs the ARMv8 crypto extensions (AES/PMULL) and will refuse to start without them; scrypt and SHA256d run without."
 fi
 
 if [ "$IS_TERMUX" = 1 ]; then
@@ -94,13 +105,27 @@ if [ -n "${PRIMO_DOWNLOAD_URL:-}" ] || [ "$PRIMO_BASE_URL" != "https://primolab.
 else
     CURL_PROTO="--proto =https"
 fi
-# shellcheck disable=SC2086 — CURL_PROTO is intentionally word-split
+# shellcheck disable=SC2086 # CURL_PROTO is intentionally word-split
 curl -fL $CURL_PROTO --retry 3 -o "$TMPDIR_DL/$ASSET" "$URL" \
     || die "Download failed. Check the URL above (no release published yet?) or set PRIMO_DOWNLOAD_URL."
 
-# Verify SHA-256 when a checksum is published next to the tarball (always
-# true for primolab.dev/dl; may be absent on ad-hoc mirrors — warn there).
+# Verify SHA-256. primolab.dev/dl always publishes a .sha256 next to the
+# tarball, so for the default URL a missing checksum (or sha256sum) is an
+# error, not something to install past; ad-hoc mirrors may lack one, and
+# there it stays a warning.
+if [ -z "${PRIMO_DOWNLOAD_URL:-}" ] && [ "$PRIMO_BASE_URL" = "https://primolab.dev/dl" ]; then
+    CANONICAL_URL=1
+else
+    CANONICAL_URL=0
+fi
+unverified() {
+    if [ "$CANONICAL_URL" = 1 ]; then
+        die "$1 — refusing to install unverified from primolab.dev (retry later, or set PRIMO_DOWNLOAD_URL to install from elsewhere)."
+    fi
+    warn "$1 — skipping checksum verification."
+}
 if command -v sha256sum >/dev/null 2>&1; then
+    # shellcheck disable=SC2086 # CURL_PROTO is intentionally word-split
     if curl -fsL $CURL_PROTO -o "$TMPDIR_DL/$ASSET.sha256" "$URL.sha256" 2>/dev/null; then
         EXPECTED="$(awk '{print $1}' "$TMPDIR_DL/$ASSET.sha256")"
         ACTUAL="$(sha256sum "$TMPDIR_DL/$ASSET" | awk '{print $1}')"
@@ -108,16 +133,20 @@ if command -v sha256sum >/dev/null 2>&1; then
             || die "SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL) — refusing to install."
         info "SHA-256 verified."
     else
-        warn "No .sha256 published next to the download — skipping checksum verification."
+        unverified "No .sha256 could be fetched next to the download"
     fi
 else
-    warn "sha256sum not found — skipping checksum verification."
+    unverified "sha256sum not found"
 fi
 
 tar -xzf "$TMPDIR_DL/$ASSET" -C "$TMPDIR_DL" || die "Failed to extract $ASSET"
 [ -f "$TMPDIR_DL/$BINARY" ] || die "Archive did not contain the $BINARY binary"
 
 install_deps
+
+# Check the new binary runs BEFORE it replaces a working install.
+"$TMPDIR_DL/$BINARY" --version >/dev/null 2>&1 \
+    || die "The downloaded binary failed to run here — likely missing runtime libraries (see warnings above). Nothing was installed."
 
 info "Installing to $INSTALL_DIR/$BINARY..."
 if mkdir -p "$INSTALL_DIR" 2>/dev/null && [ -w "$INSTALL_DIR" ]; then

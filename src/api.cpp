@@ -1,6 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Legacy-compatible monitoring API for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * Provides a read-focused ccminer-style TCP API so existing dashboards and
  * tooling can consume Primo runtime statistics without changing the mining
@@ -19,21 +24,41 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "cpu_features.h"
+#include "dev_fee.h"
 #include "miner.h"
+#ifdef PRIMO_RANDOMX
+#include "randomx_algo.h"
+#endif
 #include "stratum_internal.h"
 
 #define API_VERSION "1.9"
 #define API_BACKLOG 10
 #define API_BUFFER_SIZE 16384
-#define API_RECV_SIZE 1024
-#define API_HISTORY_SIZE 50
+/* A browser's WebSocket upgrade carries its cookies and user agent: 1 KB cut
+ * such a request before its Sec-WebSocket-Key line. 8 KB is the usual HTTP
+ * header limit. */
+#define API_RECV_SIZE 8192
+/* Unread request bytes at close() make the kernel send a reset, which can
+ * cost the client the response it has not read yet: drain up to this many. */
+#define API_DRAIN_MAX 65536
+/* ccminer's histo ring holds 50 samples; one sample round writes one per
+ * thread, so above 25 threads the ring grows to two rounds (else a 128-thread
+ * miner would only ever show threads 78-127). The array is sized for the
+ * maximum; api_history_capacity() is the ring length in use. */
+#define API_HISTORY_MIN 50
+#define API_HISTORY_SIZE (MAX_THREADS * 2 > API_HISTORY_MIN ? MAX_THREADS * 2 : API_HISTORY_MIN)
 #define API_CLIENT_INITIAL_READ_TIMEOUT_MS 1000
 #define API_CLIENT_IDLE_READ_TIMEOUT_MS 200
 #define API_CLIENT_WRITE_TIMEOUT_MS 1000
+/* The whole request, however it trickles in: the API is single-threaded, so
+ * a client sending a byte every 199 ms used to hold it (and shutdown) for
+ * ~200 s. */
+#define API_CLIENT_REQUEST_DEADLINE_MS 2000
 /* When the listen socket enters a persistent error state (e.g. the --api-bind
  * interface disappears because wifi was turned off), poll() reports it "ready"
  * via POLLERR on every iteration and accept() fails immediately. Back off and
@@ -80,6 +105,7 @@ static time_t g_api_last_history_sample = 0;
 static char *build_summary_response(char *out, size_t out_size, const char *params);
 static char *build_threads_response(char *out, size_t out_size, const char *params);
 static char *build_pool_response(char *out, size_t out_size, const char *params);
+static size_t api_history_capacity(void);
 static char *build_history_response(char *out, size_t out_size, const char *params);
 static char *build_hwinfo_response(char *out, size_t out_size, const char *params);
 static char *build_meminfo_response(char *out, size_t out_size, const char *params);
@@ -108,7 +134,7 @@ static size_t api_response_capacity(const struct api_command *command)
         size_t thread_count = opt_n_threads > 0 ? (size_t)opt_n_threads : (size_t)MAX_THREADS;
         capacity = 1024 + thread_count * 512;
     } else if (command->handler == build_history_response) {
-        capacity = 1024 + ((size_t)API_HISTORY_SIZE * 160);
+        capacity = 1024 + (api_history_capacity() * 160);
     } else if (command->handler == build_help_response) {
         capacity = 1024 + ((size_t)(sizeof(g_api_commands) / sizeof(g_api_commands[0])) * 32);
     }
@@ -160,15 +186,26 @@ static void api_reset_history(void)
     g_api_last_history_sample = 0;
 }
 
+static size_t api_history_capacity(void)
+{
+    size_t cap = opt_n_threads > 0 ? (size_t)opt_n_threads * 2 : 0;
+    if (cap < API_HISTORY_MIN)
+        cap = API_HISTORY_MIN;
+    return cap < API_HISTORY_SIZE ? cap : API_HISTORY_SIZE;
+}
+
 static void api_push_history_sample(const struct api_history_entry *entry)
 {
+    const size_t cap = api_history_capacity();
     g_api_history[g_api_history_head] = *entry;
-    g_api_history_head = (g_api_history_head + 1) % API_HISTORY_SIZE;
-    if (g_api_history_count < API_HISTORY_SIZE)
+    g_api_history_head = (g_api_history_head + 1) % cap;
+    if (g_api_history_count < cap)
         g_api_history_count++;
 }
 
-static void api_collect_history_sample(time_t now)
+/* now: CLOCK_MONOTONIC seconds (the sample interval); wall: time(), the
+ * sample's displayed TS. */
+static void api_collect_history_sample(time_t now, time_t wall)
 {
     struct miner_api_snapshot miner_snapshot;
     struct stratum_api_pool_snapshot pool_snapshot;
@@ -183,7 +220,7 @@ static void api_collect_history_sample(time_t now)
     }
 
     miner_get_api_snapshot(&miner_snapshot);
-    stratum_get_api_pool_snapshot(miner_get_current_pool_index(), &pool_snapshot);
+    stratum_get_api_pool_snapshot(devfee_api_pool_index(miner_get_current_pool_index()), &pool_snapshot);
 
     for (int i = 0; i < miner_snapshot.thread_count && i < MAX_THREADS; i++) {
         struct api_history_entry entry;
@@ -198,7 +235,7 @@ static void api_collect_history_sample(time_t now)
         entry.hash_count = (total_hashes >= previous_hashes) ? (total_hashes - previous_hashes)
                                                              : total_hashes;
         entry.id = g_api_history_next_id++;
-        entry.timestamp = now;
+        entry.timestamp = wall;
 
         g_api_previous_hash_totals[i] = total_hashes;
         api_push_history_sample(&entry);
@@ -273,10 +310,20 @@ static ssize_t api_recv_request(int fd, char *request, size_t request_size)
         return -1;
 
     request[0] = '\0';
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
 
     while (used + 1 < request_size) {
         int timeout_ms = used == 0 ? API_CLIENT_INITIAL_READ_TIMEOUT_MS
                                    : API_CLIENT_IDLE_READ_TIMEOUT_MS;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long left_ms = API_CLIENT_REQUEST_DEADLINE_MS -
+                       ((now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L);
+        if (left_ms <= 0)
+            break;
+        if (timeout_ms > left_ms)
+            timeout_ms = (int)left_ms;
         ssize_t received;
         int ready = api_wait_for_fd(fd, false, timeout_ms);
 
@@ -289,8 +336,11 @@ static ssize_t api_recv_request(int fd, char *request, size_t request_size)
         if (received < 0) {
             if (errno == EINTR)
                 continue;
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && used > 0)
-                break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (used > 0)
+                    break;
+                continue;   /* spurious readiness: wait again, inside the deadline */
+            }
             return -1;
         }
         if (received == 0)
@@ -348,18 +398,53 @@ static bool api_send_all(int fd, const void *buffer, size_t length)
     return true;
 }
 
+/* The value of HTTP header `name` (with its colon), matched
+ * case-insensitively at a line start as RFC 7230 requires, or NULL. */
+static char *api_find_header(char *request, const char *name)
+{
+    size_t name_len = strlen(name);
+
+    for (char *line = request; line && *line; ) {
+        if (strncasecmp(line, name, name_len) == 0) {
+            char *value = line + name_len;
+            while (*value == ' ' || *value == '\t')
+                value++;
+            return value;
+        }
+        line = strchr(line, '\n');
+        if (line)
+            line++;
+    }
+    return NULL;
+}
+
+/* True when the client offered the "text" WebSocket subprotocol; the
+ * handshake may only name one the client asked for (RFC 6455 4.1). */
+static bool api_websocket_wants_text(char *request)
+{
+    const char *value = api_find_header(request, "Sec-WebSocket-Protocol:");
+
+    while (value && *value && *value != '\r' && *value != '\n') {
+        while (*value == ' ' || *value == ',')
+            value++;
+        if (strncasecmp(value, "text", 4) == 0 &&
+            (value[4] == '\0' || value[4] == ',' || value[4] == ' ' ||
+             value[4] == '\r' || value[4] == '\n'))
+            return true;
+        while (*value && *value != ',' && *value != '\r' && *value != '\n')
+            value++;
+    }
+    return false;
+}
+
 static const char *api_find_websocket_key(char *request)
 {
     char *key;
     char *line_end;
 
-    key = strstr(request, "Sec-WebSocket-Key:");
+    key = api_find_header(request, "Sec-WebSocket-Key:");
     if (!key)
         return NULL;
-
-    key += strlen("Sec-WebSocket-Key:");
-    while (*key == ' ')
-        key++;
 
     line_end = strchr(key, '\r');
     if (!line_end)
@@ -528,7 +613,8 @@ static void api_base64_encode(const unsigned char *in, size_t in_len, char *out)
     out[o] = '\0';
 }
 
-static int api_send_websocket_response(int fd, const char *response, const char *client_key)
+static int api_send_websocket_response(int fd, const char *response, const char *client_key,
+                                       bool subprotocol_text)
 {
     unsigned char digest[API_SHA1_DIGEST_LENGTH];
     unsigned char frame_header[10];
@@ -550,9 +636,9 @@ static int api_send_websocket_response(int fd, const char *response, const char 
              "Upgrade: WebSocket\r\n"
              "Connection: Upgrade\r\n"
              "Sec-WebSocket-Accept: %s\r\n"
-             "Sec-WebSocket-Protocol: text\r\n"
+             "%s"
              "\r\n",
-             accept_key);
+             accept_key, subprotocol_text ? "Sec-WebSocket-Protocol: text\r\n" : "");
 
     payload_len = strlen(response);
     memset(frame_header, 0, sizeof(frame_header));
@@ -638,8 +724,20 @@ static int api_open_listen_socket(void)
             continue;
         }
 
-        applog(LOG_WARNING, "API bind to %s:%d failed: %s",
-               bind_addr, port, strerror(errno));
+        /* An explicitly requested port is a contract with whatever asked
+         * for it (the APK dashboard hardcodes its poll port), so failing to
+         * take it is fatal - see the api_start_service() call sites. */
+        if (opt_api_port_explicit) {
+            applog(LOG_ERR, "API bind to %s:%d failed: %s",
+                   bind_addr, port, strerror(errno));
+            if (errno == EADDRINUSE) {
+                applog(LOG_ERR, "Port %d is already in use - another miner instance may still be running",
+                       port);
+            }
+        } else {
+            applog(LOG_WARNING, "API bind to %s:%d failed: %s",
+                   bind_addr, port, strerror(errno));
+        }
         close(listen_fd);
         return -1;
     }
@@ -673,6 +771,20 @@ static const struct api_command *api_find_command(const char *command)
     return NULL;
 }
 
+/* Discard request bytes the handler did not read (non-blocking, bounded), so
+ * the close() that follows is an orderly one, not a reset. */
+static void api_drain_unread(int fd)
+{
+    char scratch[4096];
+    size_t drained = 0;
+    while (drained < API_DRAIN_MAX) {
+        ssize_t n = recv(fd, scratch, sizeof(scratch), MSG_DONTWAIT);
+        if (n <= 0)
+            break;
+        drained += (size_t)n;
+    }
+}
+
 static void api_handle_client(int client_fd)
 {
     char request[API_RECV_SIZE + 1];
@@ -687,6 +799,8 @@ static void api_handle_client(int client_fd)
     received = api_recv_request(client_fd, request, sizeof(request));
     if (received <= 0)
         return;
+    /* Before the parse, which cuts the request into pieces. */
+    bool ws_text = api_websocket_wants_text(request);
 
     if (!api_parse_command(request, command, sizeof(command), params, sizeof(params), &websocket_key))
         return;
@@ -706,7 +820,7 @@ static void api_handle_client(int client_fd)
     api_command->handler(response, response_size, params);
 
     if (websocket_key)
-        api_send_websocket_response(client_fd, response, websocket_key);
+        api_send_websocket_response(client_fd, response, websocket_key, ws_text);
     else
         api_send_response(client_fd, response);
 
@@ -730,7 +844,7 @@ static void *api_thread_main(void *userdata)
         return NULL;
     }
 
-    g_api_startup_time = time(NULL);
+    g_api_startup_time = miner_mono_seconds();
     api_reset_history();
 
     pthread_mutex_lock(&g_api_service_lock);
@@ -749,7 +863,7 @@ static void *api_thread_main(void *userdata)
     while (!miner_should_abort() && !api_shutdown_requested()) {
         int ready;
 
-        api_collect_history_sample(time(NULL));
+        api_collect_history_sample(miner_mono_seconds(), time(NULL));
 
         ready = api_wait_for_fd(listen_fd, false, 1000);
         if (ready < 0) {
@@ -791,8 +905,21 @@ static void *api_thread_main(void *userdata)
                 break;
             }
 
+            /* accept() does not pass the listener's O_NONBLOCK on: without
+             * it a client that stops reading blocks send() (and this thread
+             * and the shutdown join) forever, and the write timeout in
+             * api_send_all never runs. */
+            int client_flags = fcntl(client_fd, F_GETFL, 0);
+            if (client_flags < 0 || fcntl(client_fd, F_SETFL, client_flags | O_NONBLOCK) < 0) {
+                close(client_fd);
+                continue;
+            }
             api_handle_client(client_fd);
+            api_drain_unread(client_fd);
             close(client_fd);
+            /* Drain the queue, but not past a shutdown. */
+            if (miner_should_abort() || api_shutdown_requested())
+                break;
         }
     }
 
@@ -809,11 +936,22 @@ static void *api_thread_main(void *userdata)
     return NULL;
 }
 
+/* User pools only: the hidden dev-fee slot is not one of them. */
+static int api_user_pool_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < num_pools; i++)
+        if (!devfee_is_dev_pool(i))
+            n++;
+    return n;
+}
+
 static char *build_summary_response(char *out, size_t out_size, const char *params)
 {
     struct miner_api_snapshot miner_snapshot;
     struct stratum_api_pool_snapshot pool_snapshot;
-    time_t now = time(NULL);
+    time_t now = time(NULL);              /* TS: wall clock (ccminer semantics) */
+    time_t mono = miner_mono_seconds();   /* UPTIME: monotonic, like start_time */
     double uptime;
     double accepted_per_minute;
     double diff = 0.0;
@@ -821,29 +959,33 @@ static char *build_summary_response(char *out, size_t out_size, const char *para
     (void)params;
 
     miner_get_api_snapshot(&miner_snapshot);
-    stratum_get_api_pool_snapshot(miner_get_current_pool_index(), &pool_snapshot);
+    stratum_get_api_pool_snapshot(devfee_api_pool_index(miner_get_current_pool_index()), &pool_snapshot);
 
     if (pool_snapshot.work_ready)
         diff = pool_snapshot.current_work.targetdiff;
 
-    /* UPTIME is mining uptime (ccminer semantics), measured from when mining
+    /* HASHES (not in ccminer) is every hash done since start, all threads: two
+     * reads give the DELIVERED rate over a window, stalls included, which the
+     * smoothed KHS hides (long device-bench runs use it).
+     * UPTIME is mining uptime (ccminer semantics), measured from when mining
      * started — not from when the API server thread came up. Falls back to API
      * uptime only if the mining clock isn't running yet. */
     uptime = miner_snapshot.runtime_active
-        ? difftime(now, miner_snapshot.start_time)
-        : (g_api_startup_time ? difftime(now, g_api_startup_time) : 0.0);
+        ? difftime(mono, miner_snapshot.start_time)
+        : (g_api_startup_time ? difftime(mono, g_api_startup_time) : 0.0);
     accepted_per_minute = uptime > 0.0
         ? (60.0 * pool_snapshot.runtime_stats.share_accepted_total) / uptime
         : 0.0;
 
     snprintf(out, out_size,
              "NAME=%s;VER=%s;API=%s;ALGO=%s;GPUS=%d;KHS=%.2f;SOLV=%d;ACC=%u;REJ=%u;"
-             "ACCMN=%.3f;DIFF=%.6f;NETKHS=%.0f;POOLS=%d;WAIT=%u;UPTIME=%.0f;TS=%u|",
+             "ACCMN=%.3f;DIFF=%.6f;NETKHS=%.0f;POOLS=%d;WAIT=%u;UPTIME=%.0f;HASHES=%llu;TS=%u|",
              PACKAGE_NAME, PACKAGE_VERSION, API_VERSION, algo_names[opt_algo],
              miner_snapshot.thread_count, miner_snapshot.global_hashrate / 1000.0,
              0, pool_snapshot.runtime_stats.share_accepted_total,
              pool_snapshot.runtime_stats.share_rejected_total, accepted_per_minute,
-             diff, 0.0, num_pools, 0U, uptime, (unsigned int)now);
+             diff, 0.0, api_user_pool_count(), 0U, uptime,
+             (unsigned long long)miner_snapshot.total_hashes_done, (unsigned int)now);
 
     return out;
 }
@@ -887,11 +1029,23 @@ static char *build_threads_response(char *out, size_t out_size, const char *para
     return out;
 }
 
+/* Pool-supplied text (job ids, a redirected URL) goes into ;|= delimited
+ * records and terminals: replace delimiters and control bytes in place. */
+static void api_sanitize_field(char *s)
+{
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == 0x7f || c == ';' || c == '|' || c == '=')
+            *s = '_';
+    }
+}
+
 static char *build_pool_response(char *out, size_t out_size, const char *params)
 {
     struct stratum_api_pool_snapshot snapshot;
-    int pool_index = miner_get_current_pool_index();
-    time_t now = time(NULL);
+    /* During a dev slice: the user pool, never the hidden slot. */
+    int pool_index = devfee_api_pool_index(miner_get_current_pool_index());
+    time_t now = miner_mono_seconds();   /* LAST and UPTIME are intervals */
     uint32_t last_share = 0;
     uint32_t uptime = 0;
     char pool_label[64];
@@ -901,9 +1055,11 @@ static char *build_pool_response(char *out, size_t out_size, const char *params)
     uint32_t height = 0;
 
     if (params && params[0] != '\0') {
-        int requested = atoi(params);
-        if (requested >= 0 && requested < num_pools)
-            pool_index = requested;
+        char *end = NULL;
+        long requested = strtol(params, &end, 10);
+        if (end != params && *end == '\0' && requested >= 0 && requested < num_pools &&
+            !devfee_is_dev_pool((int)requested))
+            pool_index = (int)requested;
     }
 
     stratum_get_api_pool_snapshot(pool_index, &snapshot);
@@ -913,13 +1069,29 @@ static char *build_pool_response(char *out, size_t out_size, const char *params)
     if (g_api_startup_time)
         uptime = (uint32_t)(now - g_api_startup_time);
 
-    if (pools[pool_index].name[0]) {
-        snprintf(pool_label, sizeof(pool_label), "%s", pools[pool_index].name);
-    } else if (pools[pool_index].short_url[0]) {
-        snprintf(pool_label, sizeof(pool_label), "%s", pools[pool_index].short_url);
+    if (snapshot.name[0]) {
+        snprintf(pool_label, sizeof(pool_label), "%s", snapshot.name);
+    } else if (snapshot.short_url[0]) {
+        snprintf(pool_label, sizeof(pool_label), "%s", snapshot.short_url);
     } else {
-        snprintf(pool_label, sizeof(pool_label), "%s", pools[pool_index].url);
+        snprintf(pool_label, sizeof(pool_label), "%s", snapshot.url);
     }
+    api_sanitize_field(pool_label);
+    /* Never publish a URL's user:password@ part (the API can be open to the
+     * LAN): "scheme://user:pw@host:port" -> "scheme://host:port". */
+    {
+        char *auth = strstr(snapshot.url, "://");
+        auth = auth ? auth + 3 : snapshot.url;
+        char *end = auth + strcspn(auth, "/");
+        char *at = NULL;
+        for (char *q = auth; q < end; q++)
+            if (*q == '@')
+                at = q;
+        if (at)
+            memmove(auth, at + 1, strlen(at + 1) + 1);
+    }
+    api_sanitize_field(snapshot.url);
+    api_sanitize_field(snapshot.user);
 
     xnonce2_hex[0] = '\0';
     if (snapshot.work_ready) {
@@ -930,6 +1102,7 @@ static char *build_pool_response(char *out, size_t out_size, const char *params)
             cbin2hex(xnonce2_hex + 2, (const char *)snapshot.current_work.xnonce2, xnonce2_len);
         }
 
+        api_sanitize_field(snapshot.current_work.job_id);
         job_id = snapshot.current_work.job_id;
         diff = snapshot.current_work.targetdiff;
         height = snapshot.current_work.height;
@@ -938,7 +1111,7 @@ static char *build_pool_response(char *out, size_t out_size, const char *params)
     snprintf(out, out_size,
              "POOL=%s;ALGO=%s;URL=%s;USER=%s;SOLV=%d;ACC=%u;REJ=%u;STALE=%u;H=%u;JOB=%s;DIFF=%.6f;"
              "BEST=%.6f;N2SZ=%u;N2=%s;PING=%u;DISCO=%u;WAIT=%u;UPTIME=%u;LAST=%u|",
-             pool_label, algo_names[opt_algo], pools[pool_index].url, pools[pool_index].user,
+             pool_label, algo_names[opt_algo], snapshot.url, snapshot.user,
              0, snapshot.accepted_count, snapshot.rejected_count, 0U, height, job_id, diff,
              snapshot.best_share, snapshot.work_ready ? (unsigned int)snapshot.current_work.xnonce2_len : 0U,
              xnonce2_hex, 0U, 0U, 0U, uptime, last_share);
@@ -956,7 +1129,8 @@ static char *build_history_response(char *out, size_t out_size, const char *para
 
     out[0] = '\0';
     for (size_t offset = 0; offset < g_api_history_count; offset++) {
-        size_t index = (g_api_history_head + API_HISTORY_SIZE - g_api_history_count + offset) % API_HISTORY_SIZE;
+        const size_t cap = api_history_capacity();
+        size_t index = (g_api_history_head + cap - g_api_history_count + offset) % cap;
         const struct api_history_entry *entry = &g_api_history[index];
 
         if (filter_thread >= 0 && entry->thread_id != filter_thread)
@@ -986,7 +1160,7 @@ static char *build_hwinfo_response(char *out, size_t out_size, const char *param
 
     cpu_temp = get_cpu_temp();
     /* Topology globals are hotplug-mutable; read via the locked helper
-     * (g_topology_lock is static to miner.cpp) — see CLAUDE.md locking notes. */
+     * (g_topology_lock is static to miner.cpp). */
     int api_num_cpus = miner_topology_num_cpus();
     snprintf(out, out_size, "OS=%s;NVDRIVER=%s;CPUS=%d;CPUTEMP=%d;CPUFREQ=%d|",
              api_get_os_name(os_name, sizeof(os_name)), "",
@@ -997,11 +1171,26 @@ static char *build_hwinfo_response(char *out, size_t out_size, const char *param
 
 static char *build_meminfo_response(char *out, size_t out_size, const char *params)
 {
+    size_t pos = 0;
+
     (void)params;
 
-    snprintf(out, out_size, "STATS=%u;HASHLOG=%u;MEM=%llu|",
-             (unsigned int)g_api_history_count, 0U,
-             (unsigned long long)sizeof(g_api_history));
+    /* ccminer's keys and meaning: MEM is the BYTES this API keeps for its
+     * stats history, not the miner's memory ("MEM=2400" is 2.4 KB). The
+     * miner's real footprint is RandomX's, reported in the RX* keys. */
+    out[0] = '\0';
+    api_appendf(out, out_size, &pos, "STATS=%u;HASHLOG=%u;MEM=%llu",
+                (unsigned int)g_api_history_count, 0U,
+                (unsigned long long)sizeof(g_api_history));
+#ifdef PRIMO_RANDOMX
+    unsigned long long rx_bytes = 0;
+    int rx_large_pages = 0;
+    int rx_mode = randomx_memory_info(&rx_bytes, &rx_large_pages);
+    if (rx_mode)
+        api_appendf(out, out_size, &pos, ";RXMODE=%s;RXMEM=%llu;RXHUGEPAGES=%d",
+                    rx_mode == 2 ? "fast" : "light", rx_bytes, rx_large_pages);
+#endif
+    api_appendf(out, out_size, &pos, "|");
     return out;
 }
 
@@ -1070,7 +1259,10 @@ bool api_start_service(void)
     }
 
     pthread_mutex_lock(&g_api_service_lock);
-    while (!g_api_startup_complete)
+    /* Or until the thread is gone: one that saw an abort right after its
+     * startup clears startup_complete again on the way out, and waiting
+     * for the flag alone then never ended (Ctrl+C during startup). */
+    while (!g_api_startup_complete && g_api_thread_active)
         pthread_cond_wait(&g_api_service_cond, &g_api_service_lock);
     startup_succeeded = g_api_startup_succeeded;
     pthread_mutex_unlock(&g_api_service_lock);

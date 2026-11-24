@@ -29,9 +29,8 @@ trusted LAN — reports that assume a hostile LAN are still welcome.
 ## Known, deliberate trade-offs
 
 - **`stratum+ssl://` does not verify pool certificates.** Mining pools
-  overwhelmingly use self-signed TLS certificates, and the Android app
-  connects by resolved IP (its sandbox blocks native DNS), so peer and
-  hostname verification are disabled — the norm across mining software.
+  overwhelmingly use self-signed TLS certificates, so peer and hostname
+  verification are disabled — the norm across mining software.
   Treat stratum TLS as transport privacy, not pool authentication; note
   that stratum credentials are a wallet address, not a secret.
 - **DNS fallback queries public resolvers directly.** When (and only when)
@@ -42,10 +41,11 @@ trusted LAN — reports that assume a hostile LAN are still welcome.
 - **The dev fee routes through PrimoLab's proxy, with a version tag as the
   login.** Each dev-fee slice first connects to `fee.primolab.dev` (the
   open-source [primo-miner-proxy](https://gitlab.com/PrimoLab/primo-miner-proxy)),
-  falling back to a compiled-in direct pool, then skipping the slice, if it
-  is unreachable — the fee never costs you mining time. The login sent to
-  the proxy is a non-identifying `<version>-<platform>` tag (e.g.
-  `1.0.8-cli`), **not your wallet or any user identifier**; the proxy swaps
+  falling back to a compiled-in direct pool, then skipping the rest of the
+  slice, if it is unreachable — every attempt is bounded by the 60-second
+  slice, so a failing fee target never takes longer than the slice itself.
+  The login sent to the proxy is a non-identifying `<version>-<platform>`
+  tag (e.g. `1.1.1-cli`), **not your wallet or any user identifier**; the proxy swaps
   in the real dev wallet server-side. That tag is anonymous
   version-distribution telemetry. The proxy masks connecting IPs to a
   network prefix (/24 v4, /48 v6) everywhere it logs or exposes them and

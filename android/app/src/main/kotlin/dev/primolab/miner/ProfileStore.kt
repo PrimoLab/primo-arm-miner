@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 package dev.primolab.miner
 
 import android.content.Context
@@ -10,19 +16,25 @@ import java.io.FileOutputStream
  * Temp-file + atomic-rename write, so a process kill or power loss mid-write
  * can never leave a truncated/corrupt file behind (the reader sees either the
  * old content or the new, nothing in between). fsync before the rename so the
- * data actually hits storage before the name flips.
+ * data actually hits storage before the name flips. Throws IOException when
+ * the write or the rename fails (storage full): the old file is then left as
+ * it was -- it used to fall back to an in-place write, which a kill could
+ * leave truncated. Callers on a UI action catch it and say "not saved".
  */
 internal fun File.writeTextAtomic(text: String) {
     val tmp = File(parentFile, "$name.tmp")
-    FileOutputStream(tmp).use { fos ->
-        fos.write(text.toByteArray())
-        fos.fd.sync()
+    try {
+        FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray())
+            fos.fd.sync()
+        }
+    } catch (e: java.io.IOException) {
+        tmp.delete()
+        throw e
     }
     if (!tmp.renameTo(this)) {
-        // Same-directory rename in filesDir shouldn't fail; if it somehow
-        // does, a direct write beats silently dropping the update.
         tmp.delete()
-        writeText(text)
+        throw java.io.IOException("cannot replace $name")
     }
 }
 
@@ -42,8 +54,10 @@ internal fun File.writeTextAtomic(text: String) {
  *
  * profiles.json shape (v2):
  *   { "active": "verus", "lanApi": false,
- *     "algos": { "verus": { "threads": 4,
+ *     "chargingOnly": false, "lowBatteryStop": false, "lowBatteryPct": 20,
+ *     "algos": { "verus": { "threads": 4, "cpuList": "1-7",
  *                           "pools": [ {url,user,pass}, ... ] }, ... } }
+ * cpuList is optional ("" / absent = every CPU).
  * v1 entries ({url,user,pass,threads} flat per algo) migrate on read.
  */
 object ProfileStore {
@@ -73,6 +87,8 @@ object ProfileStore {
     data class Profile(
         var pools: MutableList<Pool> = mutableListOf(Pool()),
         var threads: Int = 4,
+        /** CPUs to mine on, the miner's cpu-list syntax; blank = every CPU. */
+        var cpuList: String = "",
     )
 
     /**
@@ -92,21 +108,42 @@ object ProfileStore {
                 cache = it
                 return it
             }
+            // Unreadable (truncated write, manual edit): keep the user's data
+            // rather than overwrite it with a migration on the next save.
+            runCatching { f.copyTo(File(ctx.filesDir, "profiles.json.bad"), overwrite = true) }
+            android.util.Log.w("ProfileStore", "profiles.json unreadable; kept as profiles.json.bad")
         }
-        // Migrate an existing single config.json into its algo's profile.
+        // Migrate config.json (the last config the miner ran) into its algo's
+        // profile. The app writes it with a pools[] array (commitActive); the
+        // top-level url/user/pass are the pre-profiles single-pool format.
         val root = JSONObject().put("active", ALGOS[0]).put("algos", JSONObject())
         val legacy = MinerService.configFile(ctx)
         if (legacy.exists()) {
             runCatching {
                 val j = JSONObject(legacy.readText())
-                val algo = j.optString("algo", ALGOS[0])
-                root.put("active", algo)
-                root.getJSONObject("algos").put(algo, JSONObject()
-                    .put("threads", j.optInt("threads", 4))
-                    .put("pools", JSONArray().put(JSONObject()
+                // The miner's aliases ("xmr", "ltc", ...) name one of ours.
+                val algo = canonicalAlgo(j.optString("algo", ALGOS[0])) ?: ALGOS[0]
+                // A pools[] entry without user/pass inherits the top-level
+                // ones (as the native parser does); a profile pool has no
+                // such fallback, so copy them in.
+                val pools = j.optJSONArray("pools")?.takeIf { it.length() > 0 }?.also { arr ->
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        if (!p.has("user") && j.has("user")) p.put("user", j.optString("user"))
+                        if (!p.has("pass") && j.has("pass")) p.put("pass", j.optString("pass"))
+                    }
+                } ?: JSONArray().put(JSONObject()
                         .put("url", j.optString("url"))
                         .put("user", j.optString("user"))
-                        .put("pass", j.optString("pass", "x")))))
+                        .put("pass", j.optString("pass", "x")))
+                root.put("active", algo)
+                val migrated = JSONObject()
+                    .put("threads", j.optInt("threads", 4))
+                    .put("pools", pools)
+                // Its CPU selection too: the next Save would drop it otherwise.
+                j.optString("cpu-list", "").takeIf { it.isNotBlank() && CpuList.parse(it) != null }
+                    ?.let { migrated.put("cpuList", CpuList.normalize(it)) }
+                root.getJSONObject("algos").put(algo, migrated)
             }
         }
         cache = root
@@ -117,6 +154,15 @@ object ProfileStore {
     private fun store(ctx: Context, root: JSONObject) {
         file(ctx).writeTextAtomic(root.toString())
         cache = root
+    }
+
+    /** The profile algo an algo name or miner alias means, or null. */
+    fun canonicalAlgo(name: String): String? = when (name.trim().lowercase()) {
+        "verus" -> "verus"
+        "randomx", "rx", "rx/0", "xmr", "monero" -> "randomx"
+        "scrypt", "ltc", "litecoin" -> "scrypt"
+        "sha256d", "sha256", "btc", "bitcoin" -> "sha256d"
+        else -> null
     }
 
     fun activeAlgo(ctx: Context): String =
@@ -133,6 +179,21 @@ object ProfileStore {
         store(ctx, load(ctx).put("lanApi", on))
     }
 
+    /** App-wide power rules (see PowerRules). Absent = all off. */
+    fun powerRules(ctx: Context): PowerRules = load(ctx).let {
+        PowerRules(
+            chargingOnly = it.optBoolean("chargingOnly", false),
+            lowBatteryStop = it.optBoolean("lowBatteryStop", false),
+            lowBatteryPct = it.optInt("lowBatteryPct", PowerRules.DEFAULT_PCT)
+                .coerceIn(PowerRules.MIN_PCT, PowerRules.MAX_PCT),
+        )
+    }
+
+    fun setPowerRules(ctx: Context, r: PowerRules) {
+        store(ctx, load(ctx).put("chargingOnly", r.chargingOnly)
+            .put("lowBatteryStop", r.lowBatteryStop).put("lowBatteryPct", r.lowBatteryPct))
+    }
+
     /**
      * App-wide flag: user ticked "don't show again" on the first-launch
      * disclaimer (what the app does + dev fee + own-risk). Until then the
@@ -145,8 +206,18 @@ object ProfileStore {
         store(ctx, load(ctx).put("disclaimerOk", true))
     }
 
-    fun profile(ctx: Context, algo: String): Profile {
-        val algos = load(ctx).optJSONObject("algos") ?: return Profile()
+    /** The committed profile (what Save stored and a launch uses). */
+    fun profile(ctx: Context, algo: String): Profile = profileFrom(load(ctx).optJSONObject("algos"), algo)
+
+    /** What the Configure page shows for [algo]: its unsaved draft (edits left
+     *  by switching algorithms without Save) if any, else the committed one. */
+    fun profileForEdit(ctx: Context, algo: String): Profile {
+        val drafts = load(ctx).optJSONObject("drafts")
+        return if (drafts?.optJSONObject(algo) != null) profileFrom(drafts, algo) else profile(ctx, algo)
+    }
+
+    private fun profileFrom(algos: JSONObject?, algo: String): Profile {
+        algos ?: return Profile()
         val j = algos.optJSONObject(algo) ?: return Profile()
         val pools = mutableListOf<Pool>()
         val arr = j.optJSONArray("pools")
@@ -168,7 +239,8 @@ object ProfileStore {
             ))
         }
         if (pools.isEmpty()) pools.add(Pool())
-        return Profile(pools = pools, threads = j.optInt("threads", 4))
+        return Profile(pools = pools, threads = j.optInt("threads", 4),
+                       cpuList = j.optString("cpuList", ""))
     }
 
     private fun profileJson(p: Profile): JSONObject {
@@ -177,21 +249,23 @@ object ProfileStore {
             arr.put(JSONObject()
                 .put("url", pool.url).put("user", pool.user).put("pass", pool.pass))
         }
-        return JSONObject().put("threads", p.threads).put("pools", arr)
+        val o = JSONObject().put("threads", p.threads).put("pools", arr)
+        if (p.cpuList.isNotBlank()) o.put("cpuList", p.cpuList)
+        return o
     }
 
-    /** Persist one algo's profile (does not change which algo is active). */
-    fun saveProfile(ctx: Context, algo: String, p: Profile) {
+    /** Keep unsaved edits to one algo (switching algorithms on the Configure
+     *  page). A draft is never launched: only Save commits it. */
+    fun saveDraft(ctx: Context, algo: String, p: Profile) {
         val root = load(ctx)
-        val algos = root.optJSONObject("algos") ?: JSONObject().also { root.put("algos", it) }
-        algos.put(algo, profileJson(p))
+        val drafts = root.optJSONObject("drafts") ?: JSONObject().also { root.put("drafts", it) }
+        drafts.put(algo, profileJson(p))
         store(ctx, root)
     }
 
-    /** "stratum+tcp://host:port" -> "host", used as the pool's API/log label. */
-    private fun hostOf(url: String): String =
-        url.substringAfter("://").substringBefore('/').substringBeforeLast(':')
-            .trim('[', ']').ifBlank { url }
+    /** "stratum+tcp://user:pw@host:port" -> "host", the pool's API/log label
+     *  (the API publishes it, on the LAN too: never the credentials). */
+    private fun hostOf(url: String): String = PoolUrl.hostLabel(url)
 
     /**
      * Mark [algo] active, save its profile, and flatten it into config.json so
@@ -200,9 +274,31 @@ object ProfileStore {
      * Returns true if at least one pool has a usable URL.
      */
     fun commitActive(ctx: Context, algo: String, p: Profile): Boolean {
-        saveProfile(ctx, algo, p)
-        store(ctx, load(ctx).put("active", algo))
+        // profiles.json first, in ONE write: it is the source of truth --
+        // MinerService rewrites config.json from it before every launch
+        // (writeActiveConfig), so a kill between the two writes cannot leave
+        // the dashboard showing one configuration and the miner running another.
+        val root = load(ctx)
+        val algos = root.optJSONObject("algos") ?: JSONObject().also { root.put("algos", it) }
+        algos.put(algo, profileJson(p))
+        root.optJSONObject("drafts")?.remove(algo)
+        store(ctx, root.put("active", algo))
+        return writeConfig(ctx, algo, p)
+    }
 
+    /** config.json from the active profile (MinerService, before a launch).
+     *  Without a profile store yet (first run on a legacy config.json) the
+     *  migrated profile is the same content. */
+    fun writeActiveConfig(ctx: Context) {
+        val algo = activeAlgo(ctx)
+        val p = profile(ctx, algo)
+        // A profile with no pool URL (nothing saved for it yet) must not
+        // replace a working config.json with an empty one.
+        if (p.pools.none { it.url.isNotBlank() }) return
+        writeConfig(ctx, algo, p)
+    }
+
+    private fun writeConfig(ctx: Context, algo: String, p: Profile): Boolean {
         val usable = p.pools.take(MAX_POOLS).filter { it.url.isNotBlank() }
         val primary = usable.firstOrNull() ?: Pool()
         val cfg = JSONObject()
@@ -212,11 +308,12 @@ object ProfileStore {
             // pools[] entries that omit them (blank failover user = primary's).
             .put("user", primary.user)
             .put("pass", primary.pass.ifBlank { "x" })
+        // Blank = no key: the miner then uses every CPU, as before this field.
+        if (p.cpuList.isNotBlank()) cfg.put("cpu-list", CpuList.normalize(p.cpuList))
         val arr = JSONArray()
         for (pool in usable) {
             val o = JSONObject()
-                // name = the hostname; keeps the API/logs readable after
-                // MinerService rewrites url to a resolved IP.
+                // name = the hostname, for the API and logs.
                 .put("name", hostOf(pool.url))
                 .put("url", pool.url)
             if (pool.user.isNotBlank()) o.put("user", pool.user)

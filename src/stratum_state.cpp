@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdio.h>
 #include <string.h>
 
@@ -228,7 +234,7 @@ void stratum_record_share_submit(int pooln, double sharediff)
     pthread_mutex_lock(&stratum_work_lock);
 
     if (pooln >= 0 && pooln < num_pools) {
-        pools[pooln].last_share_time = time(NULL);
+        pools[pooln].last_share_time = miner_mono_seconds();   /* read as an interval (API LAST) */
         if (sharediff > pools[pooln].best_share)
             pools[pooln].best_share = sharediff;
     }
@@ -251,6 +257,10 @@ void stratum_get_api_pool_snapshot(int pooln, struct stratum_api_pool_snapshot *
         snapshot->rejected_count = pools[pooln].rejected_count;
         snapshot->last_share_time = pools[pooln].last_share_time;
         snapshot->best_share = pools[pooln].best_share;
+        snprintf(snapshot->name, sizeof(snapshot->name), "%s", pools[pooln].name);
+        snprintf(snapshot->url, sizeof(snapshot->url), "%s", pools[pooln].url);
+        snprintf(snapshot->short_url, sizeof(snapshot->short_url), "%s", pools[pooln].short_url);
+        snprintf(snapshot->user, sizeof(snapshot->user), "%s", pools[pooln].user);
     }
 
     if (g_runtime_state.work_ready && pooln == (int)g_runtime_state.current_work.pooln) {

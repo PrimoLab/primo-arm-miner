@@ -1,6 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Shared stratum protocol selection and utility helpers for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * This file keeps the common encoding and target-conversion helpers used by
  * both the standard and Verus stratum front ends.
@@ -42,7 +47,7 @@ static const struct stratum_protocol_ops verus_protocol_ops = {
 
 #ifdef PRIMO_RANDOMX
 static const struct stratum_protocol_ops xmr_protocol_ops = {
-    .handle_notify = xmr_stratum_handle_job,
+    .handle_notify = xmr_stratum_handle_job_notify,
     .handle_set_target = NULL,
     .submit_share = xmr_stratum_submit,
     .idle_keepalive = xmr_stratum_keepalive,
@@ -95,19 +100,46 @@ bool stratum_decode_hex_field(void *output, const char *hexstr, size_t len, cons
  * snprintf(new_work->job_id, sizeof(new_work->job_id), "%s", ...) in each
  * protocol's build_*_work(), desyncing the ID we submit shares against from
  * what the pool tracks - exactly the failure mode the historical ccminer
- * "+8 skip" bug caused (see CLAUDE.md), just via truncation instead of an
+ * "+8 skip" bug caused (100% rejects), just via truncation instead of an
  * offset. Reject the job update instead of silently mining against an ID we
  * already know we can't correctly round-trip. */
 bool stratum_check_job_id_length(const char *job_id, const char *context)
 {
     size_t max_len = sizeof(((struct work *)0)->job_id) - 1; /* reserve the NUL */
 
-    if (!job_id || strlen(job_id) <= max_len)
+    if (!job_id)
         return true;
+    if (strlen(job_id) > max_len) {
+        applog(LOG_ERR, "%s: job_id too long (%zu chars, max %zu) - rejecting this job update",
+               context && context[0] ? context : "Stratum notify", strlen(job_id), max_len);
+        return false;
+    }
+    /* The id is logged, shown by the API and echoed in submits: control
+     * bytes (terminal escapes) make it malformed. */
+    for (const unsigned char *p = (const unsigned char *)job_id; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            applog(LOG_ERR, "%s: job_id with control characters - rejecting this job update",
+                   context && context[0] ? context : "Stratum notify");
+            return false;
+        }
+    }
+    return true;
+}
 
-    applog(LOG_ERR, "%s: job_id too long (%zu chars, max %zu) - rejecting this job update",
-           context && context[0] ? context : "Stratum notify", strlen(job_id), max_len);
-    return false;
+/* Copy pool-supplied text for the log with control bytes replaced, so a
+ * pool message cannot drive the terminal. Returns out. */
+const char *stratum_printable(const char *s, char *out, size_t out_len)
+{
+    size_t i = 0;
+
+    if (!out || out_len == 0)
+        return "";
+    for (; s && s[i] && i + 1 < out_len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c < 0x20 || c == 0x7f) ? '?' : (char)c;
+    }
+    out[i] = '\0';
+    return out;
 }
 
 /* json_object_set_new() steals the reference to *value and decrements it even
@@ -120,11 +152,15 @@ static int stratum_object_set_steal(json_t *obj, const char *key, json_t **value
     return json_object_set_new(obj, key, v);
 }
 
-char *stratum_build_request_line(const char *method, uint32_t id, json_t *params)
+/* jsonrpc: NULL, or the "jsonrpc" member's value (the Monero dialect sends
+ * "2.0"). Steals the params reference. */
+static char *stratum_build_request_line_jsonrpc(const char *method, uint32_t id, json_t *params,
+                                                const char *jsonrpc)
 {
     json_t *request = NULL;
     json_t *id_val = NULL;
     json_t *method_val = NULL;
+    json_t *jsonrpc_val = NULL;
     char *line = NULL;
 
     if (!method || !params) {
@@ -142,6 +178,12 @@ char *stratum_build_request_line(const char *method, uint32_t id, json_t *params
     if (stratum_object_set_steal(request, "id", &id_val) != 0)
         goto out;
 
+    if (jsonrpc) {
+        jsonrpc_val = json_string(jsonrpc);
+        if (!jsonrpc_val || stratum_object_set_steal(request, "jsonrpc", &jsonrpc_val) != 0)
+            goto out;
+    }
+
     if (stratum_object_set_steal(request, "method", &method_val) != 0)
         goto out;
 
@@ -153,6 +195,8 @@ char *stratum_build_request_line(const char *method, uint32_t id, json_t *params
 out:
     if (id_val)
         json_decref(id_val);
+    if (jsonrpc_val)
+        json_decref(jsonrpc_val);
     if (method_val)
         json_decref(method_val);
     if (params)
@@ -161,6 +205,19 @@ out:
         json_decref(request);
 
     return line;
+}
+
+char *stratum_build_request_line(const char *method, uint32_t id, json_t *params)
+{
+    return stratum_build_request_line_jsonrpc(method, id, params, NULL);
+}
+
+/* Like stratum_build_request_line but with the "jsonrpc":"2.0" member the
+ * Monero pool dialect expects; NULL params send an empty object. Steals the
+ * params reference. */
+char *xmr_build_request_line(const char *method, uint32_t id, json_t *params)
+{
+    return stratum_build_request_line_jsonrpc(method, id, params ? params : json_object(), "2.0");
 }
 
 char *stratum_build_submit_request_line(uint32_t submit_id, const char *user, const char *job_id,
@@ -184,91 +241,65 @@ char *stratum_build_submit_request_line(uint32_t submit_id, const char *user, co
 
 void cbin2hex(char *out, const char *in, size_t len)
 {
-    static const char hex_digits[] = "0123456789abcdef";
-
+    static const char digits[] = "0123456789abcdef";
     if (!out)
         return;
-
-    for (size_t byte_index = 0; byte_index < len; byte_index++) {
-        uint8_t value = (uint8_t)in[byte_index];
-        out[byte_index * 2] = hex_digits[value >> 4];
-        out[byte_index * 2 + 1] = hex_digits[value & 0x0f];
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char byte = (unsigned char)in[i];
+        out[2 * i] = digits[byte >> 4];
+        out[2 * i + 1] = digits[byte & 15];
     }
-    out[len * 2] = '\0';
+    out[2 * len] = '\0';
 }
 
 char *bin2hex(const unsigned char *in, size_t len)
 {
-    char *s = (char*)malloc((len * 2) + 1);
-    if (!s)
-        return NULL;
-    cbin2hex(s, (const char *) in, len);
-    return s;
+    char *text = (char *)malloc(2 * len + 1);
+    if (text)
+        cbin2hex(text, (const char *)in, len);
+    return text;
 }
 
 bool hex2bin(void *output, const char *hexstr, size_t len)
 {
-    unsigned char *out = (unsigned char *)output;
-
-    while (*hexstr && len) {
-        int high_nibble;
-        int low_nibble;
-
-        if (!hexstr[1]) {
-            applog(LOG_ERR, "hex2bin str truncated");
+    unsigned char *bytes = (unsigned char *)output;
+    for (size_t i = 0; i < len; ++i) {
+        const char *pair = hexstr + 2 * i;
+        if (!pair[0])
+            return false;
+        if (!pair[1]) {
+            applog(LOG_ERR, "Hexadecimal input ends halfway through a byte");
             return false;
         }
-
-        high_nibble = decode_hex_nibble(hexstr[0]);
-        low_nibble = decode_hex_nibble(hexstr[1]);
-        if (high_nibble < 0 || low_nibble < 0) {
-            char bad_byte[3];
-            bad_byte[0] = hexstr[0];
-            bad_byte[1] = hexstr[1];
-            bad_byte[2] = '\0';
-            applog(LOG_ERR, "hex2bin failed on '%s'", bad_byte);
+        int high = decode_hex_nibble(pair[0]);
+        int low = decode_hex_nibble(pair[1]);
+        if (high < 0 || low < 0) {
+            char invalid[3] = {pair[0], pair[1], '\0'};
+            applog(LOG_ERR, "Cannot decode hexadecimal byte %s", invalid);
             return false;
         }
-
-        *out++ = (unsigned char)((high_nibble << 4) | low_nibble);
-        hexstr += 2;
-        len--;
+        bytes[i] = (unsigned char)((high << 4) | low);
     }
-
-    return (len == 0 && *hexstr == 0) ? true : false;
+    return hexstr[2 * len] == '\0';
 }
 
 void diff_to_target(uint32_t *target, double diff)
 {
-    static const double difficulty_word_base = 4294967296.0;
-    static const double compact_target_base = 4294901760.0;
-    double remaining_diff = diff;
-    uint64_t compact_word;
-    int target_word;
-
-    for (target_word = 6; target_word > 0 && remaining_diff > 1.0; target_word--)
-        remaining_diff /= difficulty_word_base;
-
-    /* Clamp in double space before the uint64_t cast: casting an out-of-range
-     * double to an unsigned integer type is UB (same class as the adaptive
-     * chunk-size clamp in miner.cpp). Reachable only for absurdly small
-     * diffs (< ~2.4e-10 after scaling — scrypt divides the pool diff by
-     * 65536, so a hostile/broken pool could get here); saturating to
-     * UINT64_MAX yields the easiest representable target, which is the
-     * right degenerate behavior. */
-    double compact_value = compact_target_base / remaining_diff;
-    if (compact_value >= 18446744073709551616.0 /* 2^64 */)
-        compact_word = UINT64_MAX;
-    else
-        compact_word = (uint64_t)compact_value;
-    if (compact_word == 0 && target_word == 6) {
+    int exponent = 0;
+    double scale = 1.0;
+    while (exponent < 6 && diff > scale) {
+        scale *= 4294967296.0;
+        ++exponent;
+    }
+    double quotient = (4294901760.0 * scale) / diff;
+    uint64_t value = quotient >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)quotient;
+    memset(target, 0, 32);
+    if (exponent == 0 && value == 0) {
         memset(target, 0xff, 32);
         return;
     }
-
-    memset(target, 0, 32);
-    target[target_word] = (uint32_t)compact_word;
-    target[target_word + 1] = (uint32_t)(compact_word >> 32);
+    target[6 - exponent] = (uint32_t)value;
+    target[7 - exponent] = (uint32_t)(value >> 32);
 }
 
 bool stratum_submit(struct pool_infos *pool, struct work *work)

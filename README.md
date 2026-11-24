@@ -1,445 +1,144 @@
 # Primo ARM Miner
 
-A minimal, pure ARM-native multi-algorithm cryptocurrency miner — no x86 compatibility layer — with a ccminer-compatible CLI and configuration surface.
+A minimal, ARM-native multi-algorithm CPU miner for ARM boards, Termux and Android, with a
+ccminer-compatible command line and config. Verus (VerusHash 2.3 and 2.2), Monero (RandomX),
+scrypt (Litecoin, Dogecoin) and SHA256d (Bitcoin).
 
-**Website: <https://primolab.dev>** — per-coin setup guides (Verus, Monero,
-LTC+DOGE, Bitcoin), downloads, config/CLI/API reference, and FAQ.
+- **Website, guides and downloads: <https://primolab.dev>**
+- **Source and releases:** [GitLab](https://gitlab.com/PrimoLab/primo-arm-miner) ·
+  [GitHub](https://github.com/PrimoLab/primo-arm-miner). Canonical downloads are on
+  [primolab.dev/dl](https://primolab.dev/dl/); the forge releases carry the same files.
 
-**Guides: <https://primolab.dev/guides>** — hands-on walkthroughs:
-[mine on Android with Termux](https://primolab.dev/guides-termux-miner.html),
-[install the Android APK](https://primolab.dev/guides-android-apk-setup.html),
-and [old phone vs ESP32 NerdMiner](https://primolab.dev/guides-old-phone-vs-esp32.html).
+## Install
 
-**Source & releases: <https://gitlab.com/PrimoLab/primo-arm-miner>** —
-canonical downloads stay on [primolab.dev/dl](https://primolab.dev/dl/); the
-GitLab releases mirror the same artifacts (identical SHA-256s).
-
-## Quick Install (Linux arm64 / Termux)
+Linux arm64 or Termux:
 
 ```bash
 curl -fsSL https://primolab.dev/install.sh | sh
 ```
 
-Downloads the prebuilt binary for your platform (arm64 SBC or Android/Termux),
-verifies its SHA-256, installs runtime libraries, and prints a mining
-quickstart. ARMv8 crypto
-extensions (AES/PMULL/SHA2) are required — standard on every 64-bit ARM SoC
-of the last decade.
+The installer downloads the binary for your platform, verifies its SHA-256 and installs the two
+runtime libraries (libcurl, libjansson). On Android you can also use the app:
+[APK guide](https://primolab.dev/guides-android-apk-setup.html). Manual install, Termux and
+Alpine notes: [docs/USAGE.md](docs/USAGE.md#installing).
 
-### Runtime packages
+Needs a 64-bit ARM CPU (ARMv8 or later). Verus needs the AES and PMULL instructions, which nearly
+every 64-bit ARM chip of the last decade has.
 
-The binary links two shared libraries: **libcurl** and **libjansson**. The
-installer pulls them in automatically; if you grab the binary manually, or the
-auto-install fails (the miner then exits with a missing-library error), install
-them yourself:
+## Quick start
 
 ```bash
-# Debian / Ubuntu / Armbian / Raspberry Pi OS (arm64)
-sudo apt-get install -y libcurl4 libjansson4
+# Verus
+primo-arm-miner -a verus -o stratum+tcp://pool.verus.io:9998 -u YOUR_VRSC_ADDRESS.worker -p x
 
-# Termux (Android)
-pkg install libcurl libjansson
+# Monero (RandomX)
+primo-arm-miner -a randomx -o stratum+tcp://pool.supportxmr.com:3333 -u YOUR_XMR_ADDRESS -p x
 
-# Fedora / RHEL
-sudo dnf install libcurl jansson
-
-# Alpine
-sudo apk add curl jansson
+# Offline benchmark (Verus by default; -a scrypt / sha256d / randomx)
+primo-arm-miner --benchmark
 ```
 
-> **Termux note:** if launching fails with `CANNOT LINK EXECUTABLE ...
-> libcurl.so`, your Termux packages are out of sync (libcurl newer than its
-> ngtcp2 dependency). Run `pkg update && pkg upgrade -y` and retry.
+Or put the same settings in a `config.json` next to the binary and start it without arguments:
 
-> **DNS fallback:** if the system resolver can't resolve a pool hostname
-> (some public resolvers block mining pools; Android app sandboxes block
-> DNS for native subprocesses), the miner retries with a built-in resolver
-> that queries Cloudflare (1.1.1.1) / Google (8.8.8.8) directly. It tries
-> every address the pool's DNS publishes (IPv6 only when there is no
-> IPv4), only runs after the system resolver fails, and the whole attempt
-> is capped at ~10 seconds; set `PRIMO_DNS_FALLBACK=0` to disable it.
+```json
+{ "algo": "verus", "url": "stratum+tcp://pool.verus.io:9998", "user": "YOUR_VRSC_ADDRESS.worker", "pass": "x" }
+```
+
+Existing ccminer command lines and config files work as they are. All options, multi-pool
+failover and TLS pools: [docs/USAGE.md](docs/USAGE.md), [CONFIG_JSON.md](CONFIG_JSON.md),
+[CONFIG_EXAMPLES.md](CONFIG_EXAMPLES.md).
+
+## Hashrates
+
+Whole device, every core mining, sustained (v1.1.1 benchmark, 2026-11-24):
+
+| Device | Verus | SHA256d | scrypt | RandomX |
+| --- | --- | --- | --- | --- |
+| RK3588 board (4x A76 + 4x A55) | 6.36 MH/s | 103.5 MH/s | 28.9 kH/s | 751 H/s |
+| Galaxy S9+ (Exynos 9810) | 4.43 MH/s | 87.1 MH/s | 20.7 kH/s | 680 H/s¹ |
+| Galaxy S9 (Snapdragon 845) | 4.28 MH/s | ~64 MH/s | 15.2 kH/s | – |
+| Galaxy S8 (Exynos 8895) | 4.20 MH/s | 78.0 MH/s | 19.2 kH/s | – |
+| Galaxy S10+ (Exynos 9820) | 4.19 MH/s | 70.5 MH/s | 17.3 kH/s | ~665 H/s |
+| Galaxy A21s (Exynos 850, 8x A55) | 4.09 MH/s | 64.3 MH/s | 13.9 kH/s | 79 H/s (light mode) |
+
+Verus figures are VerusHash 2.3. On 2.2 the same devices do 17-22% more (RK3588 8.12 MH/s,
+S9+ 5.38 MH/s); the miner follows the pool. RandomX needs ~2.6 GB of free memory for fast mode;
+with less it runs light mode, about 5x slower. ¹ On 6 GB phones it may start in light mode (S9+
+170 H/s); on the command line `PRIMO_RANDOMX_LIGHT=0` forces fast mode. Single-core rates, methods and the Android throttling
+notes: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Features
 
-- **Pure ARM-native, no x86 compatibility layer** — Verus, SHA256d, and scrypt paths written directly in ARM intrinsics and AArch64 assembly, not translated from SSE
-- **Hardware crypto extensions** — ARMv8 PMULL, AES, and SHA2 instructions on the hot paths
-- **Per-core runtime optimization** — big.LITTLE topology detected at startup; interleaved CLHash, fused-dispatch CLHash, and SoA scrypt kernels enabled per thread where they win
-- **Hotplug-resilient core pinning** — pins are chosen from the platform-allowed cpuset and reconciled continuously; threads adopt cores that Android parks/wakes at runtime instead of losing their pins
-- **RandomX (Monero)** — vendored reference library (tevador/RandomX, BSD-3) with the aarch64 JIT; fast mode (~2.1 GiB dataset) with automatic light-mode fallback (256 MiB) on low-RAM devices. Other rx/0 chains work too, including extended-header forks — Zephyr (ZEPH) is live-validated (`-a randomx` pointed at a ZEPH pool with a ZEPH wallet)
-- **ccminer-compatible control surface** — same CLI flags, JSON config format, and monitoring API
-- **Full stratum support** — standard (SHA256d/scrypt), Verus/equihash, and Monero (RandomX) dialects, multi-pool failover, TLS (`stratum+ssl://`) via the system libcurl with no extra TLS library linked
-- **Self-verifying** — SHA256d, scrypt, and RandomX cross-check their optimized kernels (including the hand-written assembly) against reference implementations at startup and refuse to mine on mismatch; the Verus interleaved/fused/asm paths are cross-checked under load by `make test` and at runtime with `VERUS_X2_SELFTEST=1`
-- **Tiny footprint** — a single ~557 KB binary (~317 KB built with `PRIMO_RANDOMX=0`), two runtime libraries (libcurl, libjansson)
-
-## Performance
-
-Measured on RK3588 (4×Cortex-A55 @ 1.8 GHz + 4×Cortex-A76 @ 2.25–2.35 GHz):
-
-| Algorithm | A76 single core | 8 threads (4×A55 + 4×A76) |
-| --- | --- | --- |
-| Verus (VerusHash v2.2) | ~1.44 MH/s | ~7.5 MH/s |
-| SHA256d | ~16.3 MH/s | ~90 MH/s |
-| Scrypt (N=1024) | ~4.8 kH/s | ~25.9 kH/s |
-| RandomX (Monero rx/0) | ~160 H/s | ~690 H/s (~760 with huge pages) |
-
-RandomX numbers are fast mode (needs ~2.5 GiB free RAM; the miner falls back
-to light mode, ~5x slower, when the dataset doesn't fit — or force it with
-`PRIMO_RANDOMX_LIGHT=1`). RandomX is memory-latency bound, so LITTLE cores
-contribute far less than on the other algorithms (~7% on RK3588) and it runs
-the chassis notably hotter. On Linux SBCs, 2 MiB huge pages are ~11% faster:
-`sysctl vm.nr_hugepages=1200` (the miner logs a hint when they're missing).
-
-Galaxy S10+ (Exynos 9820, Termux): ~5.5-5.7 MH/s Verus across 8 threads.
-Per-core optimizations (two-nonce interleaved CLHash on big cores, fused
-case dispatch on ARM A75+-generation big cores, 4-lane SoA scrypt) are
-selected automatically per thread at runtime.
-
-Numbers vary with thermal headroom, governor, and per-SoC core mix.
-
-> **Android: getting full speed from the big cores.** Android throttles apps
-> that are not the *focused* foreground app, in two distinct ways:
->
-> 1. **Withheld cores (cpuset).** Backgrounded or with the screen off, the OS
->    removes one or more cores from the app's `top-app` cpuset; the miner logs
->    `Platform allows this process only N of M CPUs`. With more threads than
->    allowed cores the extras share a core (`only N core(s) available; sharing
->    CPU X with thread Y`) and show up at half rate.
-> 2. **Capped frequency (uclamp).** Even when every core is granted, a
->    non-foreground process can be held at a low CPU frequency, so a big core
->    delivers little-core hashrate. The miner detects this and logs `CPU n
->    (Cortex-Xn) only A/B MHz under sustained load — big cores appear
->    frequency-capped`.
->
-> Both are OS policy the miner cannot override, and both have the same fix: keep
-> the Termux app open on screen, or launch the miner from an **SSH or `adb shell`**
-> session — shell sessions run in the all-core, unthrottled `top-app` group even
-> with the screen off. A withheld core is re-adopted automatically (~20 s) once
-> it returns.
->
-> **MediaTek SoCs** additionally hotplug the big-core cluster *offline* under
-> sustained thermal load (the kernel uses CPU hotplug as a cooling device), so
-> the online-core set flaps in the log. This is firmware thermal management and
-> needs root to disable — improve cooling or accept the reduced sustained rate.
-
-## Building
-
-```bash
-# Makefile builds now track header dependencies automatically.
-make
-
-# or build with CMake into ./build and refresh the repo-root binary
-./build.sh
-
-# run the test harness: per-algo self-tests + end-to-end share round-trips
-# against a local mock stratum pool (plain TCP and TLS), ~45 s
-make test
-```
-
-If you are switching branches, changing toolchains, or recovering from an older mixed-object worktree, use:
-
-```bash
-make clean && make -j"$(nproc)"
-```
-
-**Requirements:**
-- 64-bit ARM CPU (aarch64) with crypto extensions (ARMv8+)
-- 32-bit ARM (ARMv7) is not supported and won't be: the hot paths are
-  hand-written AArch64 assembly, and ARMv7 lacks the PMULL/AES/SHA2
-  instructions these algorithms are built on. 32-bit-only phones are also
-  simply too old to earn anything mining — that hardware is below even the
-  "old phone" bar this project aims for.
-- `make` build defaults to `clang-16` / `clang++-16` with `lld`
-- Alternate compatible Clang driver names can be selected with `CC=...`, `CXX=...`, and `PRIMO_LINKER=...`
-- libcurl, libjansson
-
-Examples:
-
-```bash
-# Default validated toolchain
-make -j"$(nproc)"
-
-# Override compiler drivers and use the toolchain's default linker
-make clean
-CC=clang CXX=clang++ PRIMO_LINKER= make -j"$(nproc)"
-```
-
-`./build.sh` uses the same overrides for the CMake path via `CC`, `CXX`, and `PRIMO_LINKER`. Leaving `PRIMO_LINKER` empty drops the `lld`-specific linker selection.
-
-### Device build profiles
-
-The Verus CLHash hand-scheduled assembly is **selected at runtime per core**
-(it is compiled into every binary and enabled on out-of-order cores), so a
-single binary is optimal on every device — there is no longer a separate
-"fast" build to pick. `make` defaults to `PROFILE=rk3588`, which adds only the
-Cortex-A53 erratum workaround (a harmless NOP on non-A53 cores). For phones and
-SBCs without a real Cortex-A53 core you can drop it:
-
-```bash
-make PROFILE=generic
-```
-
-Both profiles produce the same runtime-dispatched binary; `generic` only omits
-the A53 erratum NOP. Both keep the `-mtune=cortex-a53` codegen tuning, which
-benchmarks fastest across heterogeneous big.LITTLE SoCs. All per-core kernel
-selection (the CLHash assembly, interleaved/fused CLHash, SoA scrypt) happens at
-runtime. (To force the portable C CLHash path for debugging: `VERUS_ASM=0`.)
-
-> **Do not raise `-march` to `armv8.2-a`.** It implies the LSE atomics extension,
-> which the compiler then emits inline; on an ARMv8.0 core (common in budget and
-> older SoCs) those instructions fault with `SIGILL` the moment mining starts.
-> The build stays on `-march=armv8-a+crypto` so one binary runs on every ARMv8 core.
-
-## License And Provenance
-
-- Distributed under `GPL-3.0-or-later`. See [`LICENSE`](LICENSE).
-- Project-level release notice: [`NOTICE`](NOTICE).
-- Known file and subsystem ancestry: [`PROVENANCE.md`](PROVENANCE.md).
-- Third-party notices that remain in-tree, such as `src/algorithm/scrypt.h`, must be preserved in redistribution.
-
-## Usage
-
-### Command Line (ccminer-compatible)
-
-```bash
-# Basic mining
-./primo-arm-miner -a verus -o stratum+tcp://pool.verus.io:9998 -u WALLET.worker
-
-# With all options
-./primo-arm-miner \
-  -a verus \
-  -o stratum+tcp://pool.verus.io:9998 \
-  -u RWallet123.worker \
-  -p x \
-  -t 8
-
-# Benchmark mode
-./primo-arm-miner --benchmark -t 4
-
-# Benchmark scrypt
-./primo-arm-miner -a scrypt --benchmark -t 4
-
-# Benchmark sha256d
-./primo-arm-miner -a sha256d --benchmark -t 4
-
-# Mine Monero (RandomX; aliases: randomx / rx / xmr / monero)
-./primo-arm-miner -a randomx -o stratum+tcp://pool.supportxmr.com:3333 -u XMR_WALLET -p x
-
-# TLS pools: use stratum+ssl:// (stratum+tcps:// also accepted). Requires a
-# TLS-enabled libcurl (any stock distro libcurl qualifies); certificates are
-# not verified, matching common miner behavior — pool certs are self-signed.
-./primo-arm-miner -a randomx -o stratum+ssl://pool.supportxmr.com:443 -u XMR_WALLET -p x
-```
-
-### JSON Config File (ccminer-compatible)
-
-```bash
-# Auto-load local ./config.json when present
-./primo-arm-miner
-
-# Or load an explicit config path
-./primo-arm-miner -c config.json
-```
-
-**config.json:**
-```json
-{
-  "algo": "verus",
-  "url": "stratum+tcp://pool.verus.io:9998",
-  "user": "RWallet123.worker",
-  "pass": "x",
-  "threads": 8,
-  "api-bind": "127.0.0.1:4068",
-  "quiet": false,
-  "debug": false
-}
-```
-
-Explicit CLI flags override values from the config file. That lets `config.json` act as a default profile while still allowing one-off overrides such as `-t 2` or `-a sha256d`. When `pools[]` is present, `-o/--url` switches the run into single-pool mode and ignores the configured pool array for that invocation.
-
-See [`CONFIG_EXAMPLES.md`](CONFIG_EXAMPLES.md) for quick copy-paste examples and [`CONFIG_JSON.md`](CONFIG_JSON.md) for the full `config.json` reference, including `api-bind`, multi-pool keys, and precedence rules.
-
-### Multi-Pool Config (ccminer pools.json compatible)
-
-```json
-{
-  "user": "wallet.worker",
-  "pass": "x",
-  "pools": [
-    {
-      "name": "Primary",
-      "url": "stratum+tcp://pool1.verus.io:9998",
-      "timeout": 180,
-      "disabled": 0
-    },
-    {
-      "name": "Backup",
-      "url": "stratum+tcp://pool2.verus.io:9998",
-      "timeout": 180,
-      "disabled": 0
-    }
-  ],
-  "threads": 8
-}
-```
-
-Top-level `user` and `pass` act as defaults for every pool entry. The miner skips `disabled` pools for startup and failover, and a pool-local `timeout` overrides the global `timeout` only for that pool.
-CLI `-u`, `-p`, `-O`, and `-T` still apply as global overrides in multi-pool mode. CLI `-o` also remains valid: it switches that invocation into single-pool mode and ignores the configured `pools[]` array.
-
-## Configuration Compatibility
-
-This miner is intended to accept the same common config files and command-line arguments used by ccminer:
-
-```bash
-# Use your existing ccminer config
-./primo-arm-miner -c /path/to/ccminer.conf
-
-# Or just replace the binary and rely on local ./config.json
-cp primo-arm-miner ccminer
-```
-
-### Supported Options
-
-**Mining:**
-- `-a, --algo` - Algorithm (`verus`, `sha256d`, `scrypt`, `randomx`)
-- `-o, --url` - Pool URL
-- `-u, --user` - Wallet + worker
-- `-p, --pass` - Password
-- `-O, --userpass` - User:pass format
-- `-t, --threads` - Thread count
-- `-c, --config` - Config file
-
-**Network:**
-- `-r, --retries` - Retry count
-- `-R, --retry-pause` - Retry delay
-- `-T, --timeout` - Timeout
-
-Startup uses the same retry policy as steady-state reconnects. With `-r -1`, the miner keeps retrying until interrupted.
-
-**Display:**
-- `-D, --debug` - Debug output
-- `-P, --protocol-dump` - Protocol dump without requiring `-D`
-- `-q, --quiet` - Quiet mode
-- `-N, --statsavg` - Stats window
-
-**Misc:**
-- `--nicehash` - RandomX: the pool owns the nonce's top byte, so the miner
-  scans only the low 24 bits. Auto-enabled when the pool advertises the
-  `nicehash` extension at login (NiceHash, xmrig-proxy, and mining-proxy
-  setups generally) — pass it only if your pool assigns nonce slices without
-  advertising them. Harmless elsewhere, but it does shrink the scan space.
-- `--benchmark` - Offline synthetic benchmark mode for all supported algorithms
-- `-b, --api-bind` - API endpoint
-- `-V, --version` - Version
-- `-h, --help` - Help
-
-## Dev Fee
-
-The miner includes a small development fee, taken as one 60-second time
-slice per cycle of mining on the developer's pool/wallet for the active
-algorithm:
-
-- **Verus: 2%** (60s per 50 minutes) — reflecting that this miner is
-  ~10%+ faster on Verus than the ccminer ARM builds it replaces
-- **SHA256d / Scrypt / RandomX: 1%** (60s per 100 minutes)
-
-The first slice lands at a random point within the first cycle (re-drawn
-every start, so the fee can't be skipped with scheduled restarts); very
-short sessions usually pay nothing. If a dev target is ever unreachable,
-the slice is skipped immediately — your mining time is never held up by it.
-One caveat for RandomX on a non-Monero rx/0 chain (e.g. Zephyr): the dev
-pool mines Monero, so each fee slice re-keys the shared dataset on entry
-and again on return (~14 s each in fast mode) — a real-world overhead the
-1% figure doesn't capture on those chains. Mining Monero itself has no
-such cost (same seed, no re-key).
-
-**Routing and privacy.** Each fee slice first connects to PrimoLab's
-aggregating stratum proxy at `fee.primolab.dev` (source:
-[primo-miner-proxy](https://gitlab.com/PrimoLab/primo-miner-proxy)), which
-lets the pool/wallet/coin be changed server-side without a new miner
-release and lets many miners' short slices share one persistent pool
-session (this is what makes the scrypt fee viable at all). If the proxy is
-unreachable the slice falls back to a direct pool+wallet compiled into the
-binary, and if that also fails the slice is skipped — the fee can only ever
-*add* a fallback attempt, never cost you mining time. The proxy login is a
-non-identifying `<version>-<platform>` tag (e.g. `1.1.0-cli`, `1.1.0-apk`) —
-**never your wallet or a user identifier**; the proxy substitutes the real
-dev wallet on its side. That tag gives us anonymous version-distribution
-telemetry; the proxy masks connecting IPs to a network prefix in its logs
-and stats, and links no address to any wallet. Set `PRIMO_DNS_FALLBACK=0`
-to disable the miner's public-resolver DNS fallback if you prefer; the fee
-still works via your platform resolver.
-
-Implemented in `src/dev_fee.cpp`; the fee and the donations below are the
-project's only funding, and forks are of course free to change it (GPL).
-
-## Validation
-
-- Startup self-tests verify the scrypt SoA path against a reference
-  implementation on every launch; `VERUS_X2_SELFTEST=1` cross-checks the
-  interleaved Verus path hash-for-hash.
-- Live share acceptance verified on pool.verus.io (Verus, 100% over 350+
-  shares), public-pool.io (SHA256d), and litecoinpool.org (scrypt).
-
-## Credits
-
-**Project Contributors:**
-- Verus implementation by Monkins1010
-- ARM optimization by Mixed-Nuts
-
-**Release Notes:**
-- Project release ancestry is documented in [`PROVENANCE.md`](PROVENANCE.md)
-- Project redistribution notice is in [`NOTICE`](NOTICE)
-- Built with substantial contributor assistance during the rewrite/compliance passes
+- **ARM-native:** NEON, PMULL, AES and SHA2 instructions and hand-written AArch64 assembly on the
+  hot paths, with no x86 emulation layer.
+- **Tuned per core:** big.LITTLE topology is detected at startup and each thread runs the code
+  path measured fastest on its core type.
+- **Self-verifying:** at every start each algorithm checks its fast code against known answers or
+  a reference implementation and refuses to mine on a mismatch; every Verus share is re-checked
+  with an exact hash before it is sent.
+- **Stratum:** Verus, Monero and standard dialects, multi-pool failover, TLS (`stratum+ssl://`).
+- **Small:** one ~745 KB binary and two runtime libraries.
+
+## Dev fee
+
+The miner mines for the developer for one 60-second slice per cycle: **2% on Verus, 1% on the
+other algorithms**. The slice goes through PrimoLab's fee proxy, which never sees your wallet.
+Details: [docs/DEV_FEE.md](docs/DEV_FEE.md).
+
+## Documentation
+
+| | |
+| --- | --- |
+| [docs/USAGE.md](docs/USAGE.md) | install, command line, config files, all options |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | full measurements, RandomX memory modes, Android throttling |
+| [docs/BUILDING.md](docs/BUILDING.md) | building from source, toolchains, build profiles |
+| [docs/DEV_FEE.md](docs/DEV_FEE.md) | how the dev fee works |
+| [docs/INTERNALS.md](docs/INTERNALS.md) | threads, locks, stratum, self-tests (for contributors) |
+| [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) | downloads, releases and how to verify them |
+| [primolab.dev guides](https://primolab.dev/guides) | per-coin setup, Termux, Android app |
 
 ## Disclaimer
 
-This software is provided **as-is, without warranty of any kind**, and you
-install and run it **entirely at your own risk**. The authors and
-contributors accept **no responsibility for any damage** resulting from its
-use.
-
-Cryptocurrency mining is one of the most demanding workloads a device can
-run. Be aware that sustained mining will:
-
-- run your CPU at or near 100% load for extended periods, generating
-  **significant heat** — especially on passively cooled phones and SBCs;
-- accelerate **battery wear** on mobile devices (mine plugged in, ideally
-  with the battery between charge limits, and never under a pillow or in
-  direct sun);
-- increase **power consumption** and may shorten the lifespan of hardware
-  that is run hot for long periods.
-
-Monitor your device temperatures, ensure adequate cooling, and stop mining
-if a device gets too hot to touch comfortably. You are also responsible for
-ensuring that mining complies with local regulations, your electricity
-arrangements, and the terms of any pool you connect to. Double-check wallet
-addresses — shares mined to a mistyped address are unrecoverable.
-
-Use responsibly.
+This software is provided **as-is, without warranty of any kind**, and you run it **entirely at
+your own risk**. Mining keeps the CPU at full load: it makes devices **hot**, draws a lot of
+**power** and speeds up **battery wear** on phones. Watch temperatures, keep devices cooled and
+plugged in, and stop if one gets too hot to touch. You are responsible for following local rules,
+your electricity arrangements and your pool's terms. Double-check wallet addresses: shares mined
+to a mistyped address are lost.
 
 ## Donations
 
-If this miner earns you something and you'd like to support it, donations
-go directly toward acquiring ARMv9 test hardware (SVE2-capable boards and
-phones) so future optimization work can target the next generation of ARM
-cores the same way this release was tuned on real ARMv8 silicon:
+Donations go toward ARMv9 test hardware, so future work can tune the next generation of ARM cores
+on real silicon:
 
 - **VRSC**: `RDArJkrPSKPhX8zwUJHLu2SJWrL4GwCgKz`
 - **XMR**: `42oukEEbeW8ippUDnUrexGS53QZ5gi28ELofq8KPgEoya1yghHACvNwbr9fJHGQWJUPz16cyJeFXcEexLuy7pBcdBzrzxvZ`
 - **LTC**: `ltc1qguj48xprktyeqm4dqrje5cr7f8g76e0mvrdjh6`
 - **BTC**: `15nR6PuUkjTyjv9dnkYd2GbjbgiMxs4dLi`
 
-## Internals
+## Credits
 
-Architecture, locking rules, per-algorithm invariants, the self-test matrix,
-and the Android pinning story are documented for contributors in
-[`docs/INTERNALS.md`](docs/INTERNALS.md).
+Primo ARM Miner is written and maintained by PrimoLab ([primolab.dev](https://primolab.dev)).
+
+**History:** PrimoLab wrote the ARM-native implementation and its optimizations. The VerusHash
+core began as a translation of the Verus code in the ccminer ARM branch by Monkins1010 (via the
+oink70 fork) -- VerusCoin's CLHash and Haraka, Apache-2.0/MIT -- into native NEON, PMULL, AES
+and assembly; no SSE-emulation code remains. The project's first control-plane code came from
+ccminer and Mixed-Nuts' portable ccminer for ARM, and cpuminer-opt was the reading reference for
+SHA256d and scrypt. In 1.1.1 the regions the audits identified as inherited GPL implementation
+code were re-implemented from written specifications; the permissive translation ancestry
+described above remains, with its notices. Thanks to all of them. Details: [`PROVENANCE.md`](PROVENANCE.md).
+
+**Upstream algorithm code**, kept under its own licences (full notices in [`NOTICE`](NOTICE)):
+VerusHash and its CLHash variant (Michael Toutonghi and the Verus Developers; CLHash by Daniel
+Lemire and Owen Kaser), Haraka v2 (kste), scrypt (Colin Percival), the ARMv8 SHA-256 intrinsics
+(Jeffrey Walton), and RandomX (tevador and the Monero Project).
 
 ## License
 
-This repository is released under `GPL-3.0-or-later`.
-
-See:
-- [`LICENSE`](LICENSE) for the full license text
-- [`NOTICE`](NOTICE) for project-level release notice
-- [`PROVENANCE.md`](PROVENANCE.md) for known ancestry and compliance notes
+- Primo ARM Miner by PrimoLab ([primolab.dev](https://primolab.dev)), Copyright (C) 2026 PrimoLab.
+- Distributed under `GPL-3.0-or-later`; see [`LICENSE`](LICENSE). Additional terms for PrimoLab
+  material are stated in [`NOTICE`](NOTICE) (GPLv3 section 7): preserve the specified attribution,
+  reasonably identify modified versions as changed, and observe the reservation of trademark
+  rights. Third-party material keeps its own licences and notices.
+- Known file and subsystem ancestry: [`PROVENANCE.md`](PROVENANCE.md).

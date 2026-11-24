@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 package dev.primolab.miner
 
 import android.util.Log
@@ -68,7 +74,11 @@ object RootBooster {
             return false
         }
         // pidof gives the miner's pid; cgroup.procs moves the whole thread group.
-        val cmd = "for p in \$(pidof libprimo.so); do echo \$p > $TOP_APP_PROCS; done"
+        // Fails (exit 1) when there is no miner pid or ANY write failed: the
+        // loop's status was the last echo's, and an empty pidof exited 0, so
+        // a boost that moved nothing reported success.
+        val cmd = "ps=\$(pidof libprimo.so) || exit 1; rc=0; " +
+            "for p in \$ps; do echo \$p > $TOP_APP_PROCS || rc=1; done; exit \$rc"
         val result = runSu(cmd) ?: run {
             Log.w(TAG, "boost timed out")
             return false

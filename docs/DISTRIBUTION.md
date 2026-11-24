@@ -7,7 +7,7 @@ ARM64 device. First written 2026-06-09 for a GitHub-Actions pipeline; rewritten
 ## Canonical downloads: primolab.dev/dl/
 
 Releases are served from **<https://primolab.dev/dl/>** — the project's own
-site — and code forges (GitLab, later GitHub) act as mirrors. This is
+site — and code forges (GitLab and GitHub) act as mirrors. This is
 deliberate: the project's GitHub org was auto-flagged by abuse detection in
 2026-06 (new org + crypto-miner topic), which taught us not to make any single
 forge the load-bearing download host.
@@ -23,8 +23,10 @@ Per release, `/dl/` holds versioned artifacts plus stable "latest" aliases
 | `primo-arm-miner-<ver>.apk` (alias `primo-arm-miner.apk`) | Android APK (release-signed) |
 
 Each tarball contains the binary plus `LICENSE`, `NOTICE`, `README.md`,
-`CONFIG_EXAMPLES.md`, and `PROVENANCE.md` — binaries never travel without the
-GPL license text.
+`CONFIG_EXAMPLES.md`, `CONFIG_JSON.md`, `PROVENANCE.md`, the `docs/`
+directory and the `LICENSES/` directory (the
+third-party texts NOTICE refers to: RandomX BSD-3 and the other vendored or
+translated parts) — binaries never travel without their license texts.
 
 **Release APK signing certificate (SHA-256 digest, same key forever):**
 `c28b614c2f6c67673ae1b1c98db914bbfb11853c0a3d49a6190ba233981cd8c3`
@@ -60,9 +62,8 @@ a divergence means a stale or tampered mirror and is a release-blocker.
 One command on the project's own arm64 box, using two frozen container
 images (an aarch64 host is non-negotiable — see "Why not cross-compile"):
 
-- **Linux artifact**: Debian + clang-16 container; `make` + the full
-  `make test` harness gate the release (self-tests plus live share
-  round-trips against a mock pool, TCP and TLS).
+- **Linux artifact**: Debian + clang-16 container; `make` and the project's
+  full test suite gate the release.
 - **Termux binary, static `libprimo.so`, and APK**: a `termux-docker`
   container carrying the *pinned clang-16 toolchain* (the same one validated
   on-device — Termux's stock newer clang measured ~5% slower on Verus).
@@ -92,12 +93,14 @@ now local in `src/api.cpp`. This deliberately avoids the libssl 1.1-vs-3
 SONAME split that would otherwise reintroduce the same portability problem an
 old-glibc build was meant to solve. The binary's `NEEDED` list is
 libcurl.so.4, libjansson.so.4, libm, libstdc++, libc — all decade-stable.
-(TLS stratum rides the *system* libcurl; no TLS library is linked.)
+(TLS stratum rides the *system* libcurl; no TLS library is linked. The APK is
+the exception: its libprimo.so links a static libcurl built with mbedTLS.)
 
 ## GitHub Actions workflow (dormant mirror path)
 
-`.github/workflows/release.yml` still exists and can build both tarballs on
-GitHub's free arm64 runners, but **Actions is disabled repo-wide on GitHub**
+`.github/workflows/release.yml` still exists and once built both tarballs
+on GitHub's free arm64 runners (it would need `cmake` added to its Linux
+dependencies for today's RandomX build), but **Actions is disabled repo-wide on GitHub**
 (see Forge mirrors above) and it is **not** the canonical release path —
 the containerized on-box pipeline above is. If it is ever revived, its three
 historical CI fixes still apply: `chmod -R a+w` the checkout before the
@@ -110,9 +113,10 @@ Never enable shared CI runners on the GitLab mirror (x86_64 anyway).
 Everything performance-critical adapts at **runtime**, which is what makes
 single-binary distribution safe:
 
-- ARMv8 crypto extensions (AES/PMULL/SHA2) are detected at startup; the
-  miner refuses to run without them (they are baseline on every ARMv8
-  phone/SBC SoC of the last decade).
+- ARMv8 crypto extensions are detected at startup, per algorithm: Verus
+  refuses to run without AES/PMULL (baseline on nearly every ARMv8
+  phone/SBC SoC of the last decade); scrypt and SHA256d use the SHA2
+  instructions when present and fall back to software SHA-256 without them.
 - big/LITTLE topology detection (sysfs MIDR + `/proc/cpuinfo` fallback for
   Android, frequency-median fallback for unknown parts) drives thread
   pinning and the per-core algorithm policies.

@@ -1,6 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Program entry point and benchmark-mode runtime for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * Substantially rewritten on 2026-03-16 from earlier GPL-licensed mining
  * software ancestry. See LICENSE and PROVENANCE.md.
@@ -27,6 +32,7 @@ static void print_startup_banner(void);
 
 static void benchmark_signal_handler(int sig)
 {
+    miner_force_exit_on_second_sigint(sig);
     benchmark_shutdown_signal = sig;
     miner_request_abort();
 }
@@ -74,9 +80,25 @@ static void init_benchmark_work(struct work *work, int thr_id)
     work->restart_generation = miner_work_generation_load();
 
     if (opt_algo == ALGO_VERUS) {
+        /* Solution version of the synthetic job: 9 (VerusHash 2.3, which VRSC
+         * switches to), or PRIMO_BENCH_VERUS_SOLVER=<n> -- 7
+         * benchmarks VerusHash 2.2. Said once, so a number is never read as
+         * the other version's. */
+        static int bench_solver = -1;
+        if (__atomic_load_n(&bench_solver, __ATOMIC_ACQUIRE) < 0) {
+            static pthread_once_t once = PTHREAD_ONCE_INIT;
+            pthread_once(&once, [] {
+                const char *e = getenv("PRIMO_BENCH_VERUS_SOLVER");
+                const int v = e && e[0] ? atoi(e) : 9;
+                const int solver = (v >= 1 && v <= 255) ? v : 9;
+                applog(LOG_INFO, "Benchmark: VerusHash %s (solution version %d)",
+                       solver >= 9 ? "2.3" : "2.2", solver);
+                __atomic_store_n(&bench_solver, solver, __ATOMIC_RELEASE);
+            });
+        }
         solution = miner_work_solution(work);
         if (solution)
-            solution[0] = 7;
+            solution[0] = (uint8_t)__atomic_load_n(&bench_solver, __ATOMIC_ACQUIRE);
         work->data[30] = thr_id * 0x10000000u;
 #ifdef PRIMO_RANDOMX
     } else if (opt_algo == ALGO_RANDOMX) {
@@ -116,6 +138,7 @@ static int run_benchmark(void)
     miner_clear_abort_flag();
     install_benchmark_signal_handlers();
     detect_cpu_topology();
+    miner_log_cpu_topology_debug();
 
     applog(LOG_INFO, "Running benchmark mode...");
     applog(LOG_INFO, "Algorithm: %s", algo_names[opt_algo]);
@@ -124,6 +147,13 @@ static int run_benchmark(void)
 
     if (!miner_init_algorithm_runtime(&benchmark_algo_ready))
         goto cleanup;
+#ifdef PRIMO_RANDOMX
+    /* Build the dataset (or cache) before the clock starts: inside the first
+     * scan it counted as hashing time, and a one-minute RandomX benchmark
+     * read about 25% low. */
+    if (opt_algo == ALGO_RANDOMX)
+        randomx_prepare_benchmark();
+#endif
 
     // Benchmark mode reuses the same thread descriptors as live mining.
     thr_info = (struct thr_info *)calloc(opt_n_threads, sizeof(struct thr_info));
@@ -136,7 +166,12 @@ static int run_benchmark(void)
     miner_work_generation_reset();
     miner_runtime_begin();
 
-    api_start_service();
+    if (!api_start_service() && opt_api_port_explicit) {
+        /* Same rule as live mining: an explicitly requested API port that we
+         * cannot take is fatal, not a warning. */
+        applog(LOG_ERR, "Cannot start the API on the requested port - aborting");
+        goto cleanup;
+    }
 
     start = time(NULL);
 
@@ -153,7 +188,12 @@ static int run_benchmark(void)
     }
 
     while (!miner_should_abort()) {
-        sleep(opt_statsavg);
+        /* In steps: an abort set from a handler on another thread is seen
+         * within 100 ms, not after a whole stats interval. */
+        for (int step = 0; step < opt_statsavg * 10 && !miner_should_abort(); step++)
+            usleep(100000);
+        if (miner_should_abort())
+            break;
 
         time_t now = time(NULL);
         double elapsed = difftime(now, start);
@@ -210,6 +250,29 @@ cleanup:
     return ret;
 }
 
+/* The RandomX benchmark batch: 500 hashes in fast mode, 50 in light mode.
+ * The cache (or dataset) is built before any benchmark thread starts
+ * (randomx_prepare_benchmark), so the mode is known here. Logged once. */
+static uint32_t benchmark_randomx_batch(int thr_id)
+{
+    uint32_t batch = 500;
+#ifdef PRIMO_RANDOMX
+    unsigned long long bytes = 0;
+    int large_pages = 0;
+    if (randomx_memory_info(&bytes, &large_pages) == 1)
+        batch = 50;
+#endif
+    if (thr_id == 0) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            applog(LOG_INFO, "RandomX benchmark: %u hashes per batch per thread%s", batch,
+                   batch == 50 ? " (light mode)" : "");
+        }
+    }
+    return batch;
+}
+
 static void *benchmark_thread(void *userdata)
 {
     struct thr_info *mythr = (struct thr_info *)userdata;
@@ -248,7 +311,12 @@ static void *benchmark_thread(void *userdata)
         // 500k batch; RandomX is 4-5 orders of magnitude slower still).
         uint32_t batch_size;
         switch (opt_algo) {
-        case ALGO_RANDOMX: batch_size = 500;    break;  /* ~10-200 H/s/thread */
+        case ALGO_RANDOMX:
+            /* fast mode ~40-200 H/s/thread; light mode ~5x slower, ~8 H/s on
+             * a throttled 8x A55 phone (Exynos 850), where 500 hashes took a
+             * minute and the first readings were 0.00 H/s */
+            batch_size = benchmark_randomx_batch(thr_id);
+            break;
         case ALGO_SCRYPT:  batch_size = 10000;  break;  /* ~2-5 kH/s/thread */
         default:           batch_size = 500000; break;  /* verus/sha256d: MH/s */
         }
@@ -276,7 +344,10 @@ static void *benchmark_thread(void *userdata)
 
 static void print_startup_banner(void)
 {
-    if (!isatty(fileno(stdout)))
+    // Print the attribution once on every start, including quiet mode and
+    // redirected output (NOTICE, GPLv3 section 7(b)). LOG_NOTICE: -q keeps it.
+    applog(LOG_NOTICE, "%s %s. %s", PRIMO_ATTRIBUTION, PACKAGE_VERSION, PRIMO_LEGAL_LINE);
+    if (opt_quiet || !isatty(fileno(stdout)))
         return;
 
     printf("\n");
@@ -289,15 +360,14 @@ int main(int argc, char *argv[])
 {
     parse_cmdline(argc, argv);
 
-    if (!opt_quiet)
-        print_startup_banner();
+    print_startup_banner();
 
     if (!opt_quiet) {
         applog(LOG_INFO, "%d miner thread(s) configured, using '%s' algorithm",
                opt_n_threads, algo_names[opt_algo]);
         int active_pool = miner_get_current_pool_index();
         if (!opt_benchmark && pools[active_pool].url[0]) {
-            applog(LOG_INFO, "Starting on %s", pools[active_pool].url);
+            applog(LOG_INFO, "Starting on %s", pool_url_log(pools[active_pool].url).s);
         }
     }
 

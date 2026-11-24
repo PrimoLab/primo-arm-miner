@@ -1,4 +1,10 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * sha256_neon.c - ARM NEON SHA256 for Bitcoin mining
  *
  * Optimized for ARM SBCs (Raspberry Pi, Orange Pi, etc.) and
@@ -9,13 +15,19 @@
  * - ARM NEON SIMD fallback
  * - Midstate optimization for Bitcoin mining
  *
- * Based on public domain implementations by:
- * - Jeffrey Walton (noloader/SHA-Intrinsics)
- * - Colin Percival (scrypt)
+ * The ARMv8 SHA-256 transforms are based on SHA-Intrinsics by Jeffrey
+ * Walton (noloader), placed in the public domain. Colin Percival's scrypt
+ * code (BSD 2-clause; notice retained in scrypt.h) was a reference for the
+ * SHA-256 helpers.
  *
  * Distributed as part of primo-arm-miner under GPL-3.0-or-later.
  */
 
+/* _GNU_SOURCE for sched_getcpu() (the per-core kernel pick). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#include <sched.h>
 #include <sha256_neon.h>
 #include <byteorder.h>
 #include <string.h>
@@ -943,17 +955,60 @@ int sha256_neon_selftest(void)
 #ifndef SHA256_STANDALONE
 
 #include "miner.h"
+#include "cpu_features.h"
 
 
-/* Hand-tuned assembly dual-nonce SHA256d (both passes, zero memcpy) */
-extern void sha256d_dual_asm(
+/* Hand-tuned assembly dual-nonce SHA256d (both passes, zero memcpy).
+ * The previous kernel (sha256_ce_asm_ref.S, full 8-word output) stays for the
+ * per-core A/B: PRIMO_SHA256D_REF=1 runs it with the old per-pair polling. */
+extern void sha256d_dual_asm_ref(const uint32_t midstate[8], const uint32_t W1_template[16],
+                                 const uint32_t W2_pad[8], uint32_t nonceA, uint32_t nonceB,
+                                 uint32_t stateA_out[8], uint32_t stateB_out[8]);
+
+/* Scans `pairs` pairs from `nonce` with the word-7 prefilter inside; returns the
+ * pairs scanned without a candidate (below `pairs` = that pair holds one).
+ * Two kernels, one source (sha256_ce_asm.S): the default starts pass 1 at
+ * round 4 from `pre` (sha256d_pre_rounds); the _nopre one (the previous
+ * kernel) runs rounds 0-3 per nonce and takes W2_pad. The scan picks one per
+ * core: sha256d_pre_for_current_cpu. */
+extern uint32_t sha256d_scan_asm(const uint32_t midstate[8], const uint32_t W1_template[16],
+                                 const uint32_t pre[8], uint32_t nonce, uint32_t pairs,
+                                 uint32_t target7);
+extern uint32_t sha256d_scan_asm_nopre(const uint32_t midstate[8], const uint32_t W1_template[16],
+                                       const uint32_t W2_pad[8], uint32_t nonce, uint32_t pairs,
+                                       uint32_t target7);
+
+/* Returns state word 7 of nonce A (bits 0-31) and B (bits 32-63); see the asm. */
+extern uint64_t sha256d_dual_asm(
+    const uint32_t midstate[8],
+    const uint32_t W1_template[16],
+    const uint32_t pre[8],
+    uint32_t nonceA,
+    uint32_t nonceB);
+extern uint64_t sha256d_dual_asm_nopre(
     const uint32_t midstate[8],
     const uint32_t W1_template[16],
     const uint32_t W2_pad[8],
     uint32_t nonceA,
-    uint32_t nonceB,
-    uint32_t stateA_out[8],
-    uint32_t stateB_out[8]);
+    uint32_t nonceB);
+
+/* The default kernel starts pass 1 at round 4: `pre` = the state after
+ * rounds 0-3 with W3 (the nonce) = 0. Rounds 0-2 never see the nonce and it
+ * enters round 3 additively on a and e, which the asm adds per nonce. */
+static void sha256d_pre_rounds(const uint32_t midstate[8], const uint32_t W1[16], uint32_t pre[8])
+{
+    uint32_t a = midstate[0], b = midstate[1], c = midstate[2], d = midstate[3];
+    uint32_t e = midstate[4], f = midstate[5], g = midstate[6], h = midstate[7];
+    for (int i = 0; i < 4; i++) {
+        const uint32_t w = i < 3 ? W1[i] : 0;
+        const uint32_t t1 = h + EP1(e) + CH(e, f, g) + K256[i] + w;
+        const uint32_t t2 = EP0(a) + MAJ(a, b, c);
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    pre[0] = a; pre[1] = b; pre[2] = c; pre[3] = d;
+    pre[4] = e; pre[5] = f; pre[6] = g; pre[7] = h;
+}
 
 /* Portable dual-nonce SHA256d fallback used when SHA2 ISA is unavailable. */
 static inline __attribute__((always_inline))
@@ -986,6 +1041,58 @@ void sha256d_dual_fallback(
     memcpy(stateB_out, H256_INIT, 32);
 
     sha256_transform_u32_dual(stateA_out, W2A, stateB_out, W2B);
+}
+
+/* The word-7 and resident-loop checks of one asm kernel (the default or the
+ * _nopre one) against the full-header reference. 0 = pass. */
+typedef uint64_t (*sha256d_dual_fn)(const uint32_t *, const uint32_t *, const uint32_t *,
+                                    uint32_t, uint32_t);
+typedef uint32_t (*sha256d_scan_fn)(const uint32_t *, const uint32_t *, const uint32_t *,
+                                    uint32_t, uint32_t, uint32_t);
+static int sha256d_kernel_selftest(sha256d_dual_fn dual, sha256d_scan_fn scan, const uint32_t arg[8],
+                                   const uint8_t header[80], const uint32_t midstate[8],
+                                   const uint32_t W1[16], uint32_t nonceA, uint32_t nonceB)
+{
+    /* The asm returns state word 7 only (the scan re-hashes candidates):
+     * check it over 16 pairs of different nonces against the reference. */
+    for (int k = 0; k < 16; k++) {
+        uint8_t hA[80], hB[80], rA[32], rB[32];
+        const uint32_t nA = nonceA + 2u * (uint32_t)k, nB = nonceB + 0x01010101u * (uint32_t)k;
+        memcpy(hA, header, 80); be32enc(hA + 76, nA);
+        memcpy(hB, header, 80); be32enc(hB + 76, nB);
+        sha256d_neon(hA, 80, rA);
+        sha256d_neon(hB, 80, rB);
+        const uint64_t h7 = dual(midstate, W1, arg, nA, nB);
+        if ((uint32_t)h7 != be32dec(rA + 28))
+            return -3;
+        if ((uint32_t)(h7 >> 32) != be32dec(rB + 28))
+            return -4;
+    }
+    /* The resident loop must stop at exactly the first pair holding a
+     * candidate. Word 7 of every pair comes from the full-header
+     * reference; the target is the LAST new minimum of 16 pairs, so the
+     * loop has to walk past the earlier pairs (a skipped or repeated pair
+     * moves the stop point), and target 0 / zero pairs scan everything. */
+    uint32_t lo[16];
+    for (int k = 0; k < 16; k++) {
+        uint8_t hA[80], hB[80], rA[32], rB[32];
+        memcpy(hA, header, 80); be32enc(hA + 76, nonceA + 2u * (uint32_t)k);
+        memcpy(hB, header, 80); be32enc(hB + 76, nonceA + 2u * (uint32_t)k + 1u);
+        sha256d_neon(hA, 80, rA);
+        sha256d_neon(hB, 80, rB);
+        const uint32_t a = __builtin_bswap32(be32dec(rA + 28)), b = __builtin_bswap32(be32dec(rB + 28));
+        lo[k] = a < b ? a : b;
+    }
+    uint32_t stop = 0;
+    for (int k = 1; k < 16; k++)
+        if (lo[k] < lo[stop])
+            stop = (uint32_t)k;
+    if (scan(midstate, W1, arg, nonceA, 16, lo[stop]) != stop)
+        return -7;
+    if (scan(midstate, W1, arg, nonceA, 16, 0) != 16 ||
+        scan(midstate, W1, arg, nonceA, 0, 0xffffffffu) != 0)
+        return -8;
+    return 0;
 }
 
 /* Cross-check the dual-nonce mining path against the straightforward
@@ -1040,20 +1147,74 @@ int sha256d_scan_selftest(void)
     if (memcmp(out, refB, 32) != 0)
         return -2;
 
-    /* Hand-tuned assembly path (the one live mining actually runs). */
+    /* Hand-tuned assembly paths (the ones live mining actually runs): both
+     * kernels, each with its own third argument. */
     if (sha256_has_crypto()) {
-        sha256d_dual_asm(midstate, W1, W2_pad, nonceA, nonceB, stateA, stateB);
+        uint32_t pre[8];
+        sha256d_pre_rounds(midstate, W1, pre);
+        int rc = sha256d_kernel_selftest(sha256d_dual_asm, sha256d_scan_asm, pre,
+                                         header, midstate, W1, nonceA, nonceB);
+        if (rc)
+            return rc;
+        rc = sha256d_kernel_selftest(sha256d_dual_asm_nopre, sha256d_scan_asm_nopre, W2_pad,
+                                     header, midstate, W1, nonceA, nonceB);
+        if (rc)
+            return rc - 10;
+        sha256d_dual_asm_ref(midstate, W1, W2_pad, nonceA, nonceB, stateA, stateB);
         for (i = 0; i < 8; i++)
             be32enc(out + i * 4, stateA[i]);
         if (memcmp(out, refA, 32) != 0)
-            return -3;
+            return -5;
         for (i = 0; i < 8; i++)
             be32enc(out + i * 4, stateB[i]);
         if (memcmp(out, refB, 32) != 0)
-            return -4;
+            return -6;
     }
 
     return 0;
+}
+
+#ifndef SHA256D_POLL_PAIRS
+#define SHA256D_POLL_PAIRS 64
+#endif
+_Static_assert(SHA256D_POLL_PAIRS >= 1, "SHA256D_POLL_PAIRS must be at least 1 (0 never advances)");
+
+/* The full SHA256d state of one nonce, the scalar way (a candidate's re-hash:
+ * sha256d_dual_asm finishes only words 4-7). */
+static void sha256d_one_state(const uint32_t midstate[8], const uint32_t W1_template[16],
+                              const uint32_t W2_pad[8], uint32_t nonce, uint32_t state[8])
+{
+    uint32_t W1[16], W2[16];
+    memcpy(W1, W1_template, sizeof(W1));
+    W1[3] = nonce;
+    memcpy(state, midstate, 32);
+    sha256_transform_u32(state, W1);
+    memcpy(W2, state, 32);
+    memcpy(W2 + 8, W2_pad, 32);
+    memcpy(state, H256_INIT, 32);
+    sha256_transform_u32(state, W2);
+}
+
+/* Which asm kernel this thread runs. The default (pass 1 from the
+ * precomputed round-3 state) measured +0.8-1.8% on Cortex-A76/A55/A53, Kryo
+ * Silver and Mongoose M3, but -1.56% on Mongoose M2 (all interleaved per-arm
+ * A/Bs with the hot code pinned, 2026-10-23). Samsung part 0x001 (M2, and the
+ * unmeasured M1 that shares the part number) keeps the previous kernel.
+ * PRIMO_SHA256D_PRE=0/1 forces it (the A/B knob). Per scan call: the thread
+ * may have moved (sched_getcpu is the ground truth, as in scrypt). */
+static int sha256d_pre_for_current_cpu(void)
+{
+    const char *env = getenv("PRIMO_SHA256D_PRE");
+    if (env && env[0])
+        return env[0] != '0';
+    const int cpu_id = sched_getcpu();
+    if (cpu_id >= 0) {
+        for (int i = 0; i < g_num_cpus; i++) {
+            if (g_cpu_cores[i].cpu_id == cpu_id)
+                return !(g_cpu_cores[i].implementer == 0x53 && g_cpu_cores[i].part_number == 0x001);
+        }
+    }
+    return 1;
 }
 
 /* Record a found SHA256d share. `state` is the raw big-endian SHA256d output,
@@ -1066,7 +1227,7 @@ static void sha256d_record_share(struct work *work, uint32_t *pdata, uint32_t *p
     pdata[19] = nonce;
     work->nonces[work->valid_nonces] = nonce;
     bn_store_share_difficulty(hash_le, ptarget, work, work->valid_nonces);
-    applog(LOG_INFO, "SHA256d: Found nonce %08x!", nonce);
+    applog(LOG_DEBUG, "SHA256d: Found nonce %08x!", nonce);
 
     if (opt_debug) {
         uint8_t hash_bytes[32];
@@ -1174,46 +1335,87 @@ int scanhash_sha256d(int thr_id, struct work *work, uint32_t max_hashes,
     };
 
     const int use_dual_asm = sha256_has_crypto();
+    const char *ref_env = getenv("PRIMO_SHA256D_REF");
+    const int use_ref = ref_env && ref_env[0] == '1';
+    const uint32_t poll_pairs = use_ref ? 1 : SHA256D_POLL_PAIRS;
+    const int use_pre = sha256d_pre_for_current_cpu();
+    uint32_t pre[8];   /* the default kernel's pass 1 starts at round 4 */
+    if (use_pre)
+        sha256d_pre_rounds(midstate, W1, pre);
 
     /* Dual-nonce mining loop using hand-tuned assembly.
      *
-     * sha256d_dual_asm() performs complete SHA256d (both passes) for two
-     * nonces with optimal A/B interleaving and zero memcpy between passes.
+     * sha256d_dual_asm() performs SHA256d (both passes) for two nonces with
+     * optimal A/B interleaving and zero memcpy between passes, finishing only
+     * state words 4-7 (the prefilter needs word 7; candidates are re-hashed).
      * Pass 1 output stays in NEON registers and feeds directly into pass 2.
      */
     uint32_t remaining_hashes = max_hashes;
+    /* The restart/abort checks (two acquire loads) run once per burst of
+     * SHA256D_POLL_PAIRS pairs, not per pair: ~8 us of stale work at most. */
     while (remaining_hashes >= 2 &&
            !miner_work_restart_requested(work->restart_generation) && !miner_should_abort()) {
-        uint32_t stateA[8], stateB[8];
-
-        if (use_dual_asm) {
-            sha256d_dual_asm(midstate, W1, W2_pad, n, n + 1, stateA, stateB);
-        } else {
-            sha256d_dual_fallback(midstate, W1, W2_pad, n, n + 1, stateA, stateB);
+        uint32_t burst = remaining_hashes / 2;
+        if (burst > poll_pairs)
+            burst = poll_pairs;
+        if (use_dual_asm && !use_ref) {
+            /* The resident asm loop scans the burst with the prefilter inside
+             * and stops at a candidate pair; the per-pair code below then
+             * recomputes that one pair and checks it in full. */
+            const uint32_t clean = use_pre
+                ? sha256d_scan_asm(midstate, W1, pre, n, burst, ptarget[7])
+                : sha256d_scan_asm_nopre(midstate, W1, W2_pad, n, burst, ptarget[7]);
+            n += 2 * clean;
+            remaining_hashes -= 2 * clean;
+            if (clean == burst)
+                continue;
+            burst = 1;
         }
+        for (; burst; burst--) {
+            uint32_t stateA[8], stateB[8];
 
-        /* Check nonce A */
-        if (__builtin_bswap32(stateA[7]) <= ptarget[7]) {
-            uint32_t hash_le[8];
-            for (int i = 0; i < 8; i++)
-                hash_le[i] = __builtin_bswap32(stateA[i]);
+            uint32_t h7A, h7B;  /* raw state word 7 of each nonce */
+            if (use_dual_asm && !use_ref) {
+                const uint64_t h7 = use_pre ? sha256d_dual_asm(midstate, W1, pre, n, n + 1)
+                                            : sha256d_dual_asm_nopre(midstate, W1, W2_pad, n, n + 1);
+                h7A = (uint32_t)h7;
+                h7B = (uint32_t)(h7 >> 32);
+            } else {
+                if (use_dual_asm)
+                    sha256d_dual_asm_ref(midstate, W1, W2_pad, n, n + 1, stateA, stateB);
+                else
+                    sha256d_dual_fallback(midstate, W1, W2_pad, n, n + 1, stateA, stateB);
+                h7A = stateA[7];
+                h7B = stateB[7];
+            }
 
-            if (hash_le_target(hash_le, ptarget))
-                sha256d_record_share(work, pdata, ptarget, stateA, hash_le, header, n);
+            /* Check nonce A. The asm returns only state word 7: a candidate
+             * that clears the word-7 prefilter is re-hashed in full first. */
+            if (__builtin_bswap32(h7A) <= ptarget[7]) {
+                uint32_t hash_le[8];
+                sha256d_one_state(midstate, W1, W2_pad, n, stateA);
+                for (int i = 0; i < 8; i++)
+                    hash_le[i] = __builtin_bswap32(stateA[i]);
+
+                if (hash_le_target(hash_le, ptarget))
+                    sha256d_record_share(work, pdata, ptarget, stateA, hash_le, header, n);
+            }
+
+            /* Check nonce B */
+            if (__builtin_bswap32(h7B) <= ptarget[7]) {
+                uint32_t hash_le[8];
+                sha256d_one_state(midstate, W1, W2_pad, n + 1, stateB);
+                for (int i = 0; i < 8; i++)
+                    hash_le[i] = __builtin_bswap32(stateB[i]);
+
+                if (hash_le_target(hash_le, ptarget) && work->valid_nonces < MAX_NONCES)
+                    sha256d_record_share(work, pdata, ptarget, stateB, hash_le, header, n + 1);
+            }
+
+            n += 2;
+            remaining_hashes -= 2;
+            if (work->valid_nonces) break;
         }
-
-        /* Check nonce B */
-        if (__builtin_bswap32(stateB[7]) <= ptarget[7]) {
-            uint32_t hash_le[8];
-            for (int i = 0; i < 8; i++)
-                hash_le[i] = __builtin_bswap32(stateB[i]);
-
-            if (hash_le_target(hash_le, ptarget) && work->valid_nonces < MAX_NONCES)
-                sha256d_record_share(work, pdata, ptarget, stateB, hash_le, header, n + 1);
-        }
-
-        n += 2;
-        remaining_hashes -= 2;
         if (work->valid_nonces) break;
     }
 

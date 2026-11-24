@@ -1,4 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+ * Copyright (C) 2026 PrimoLab (primolab.dev), for the changes and
+ * additions described below.
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Haraka v2 — ARM AES (crypto extension) implementation.
  *
  * The permutation core is an ARM NEON/AES translation of the Haraka v2
@@ -234,15 +241,24 @@ void haraka512_keyed_native(unsigned char *out, const unsigned char *in, const u
 
 /* Two forms of the MIX4 permutation network, selected at build time.
  *
- * PRIMO_HARAKA_MIX4_ZIP=0 (default): the nested vcopyq_laneq_s32 lane-copy
- * construction, 4 dependent INS per output vector.
+ * PRIMO_HARAKA_MIX4_ZIP=0: the nested vcopyq_laneq_s32 lane-copy construction,
+ * 4 dependent INS per output vector. Kept for A/B only.
  *
- * PRIMO_HARAKA_MIX4_ZIP=1: the same permutation expressed as the zip network
- * haraka512_perm_native (and haraka512_keyed_full_native) already use. The two
+ * PRIMO_HARAKA_MIX4_ZIP=1 (DEFAULT): the same permutation expressed as the
+ * zip network haraka512_perm_native (and haraka512_keyed_full_native)
+ * already use. The two
  * are provably identical — MIX4A/B's four outputs are exactly the perm's
  * hi(a,c) / lo(b,t) / hi(b,t) / lo(a,c), and MIX4_LAST's val[1] is just the
  * shared intermediate lo(s2,s3), with val[2] = hi(lo(s2,s3), lo(s0,s1)).
  * (val[1] is then dead: AES4_LAST only touches its third argument.)
+ *
+ * SCOPE: this knob reaches haraka512_keyed_native ONLY. The macros are
+ * #undef'd below it, and haraka512_keyed_x2_native (the interleaved finalizer
+ * the x2 path takes on the allowlisted cores) hand-inlines the zip network
+ * with unpack_lo/hi_epi32_native rather than using them -- so an A/B built
+ * with =0 measures the non-paired path alone. Moving the #undef's would not
+ * change that; the x2 finalizer would have to be rewritten in terms of the
+ * macros, which is a hot-path edit needing its own bracket.
  */
 #ifndef PRIMO_HARAKA_MIX4_ZIP
 #define PRIMO_HARAKA_MIX4_ZIP 1
@@ -388,28 +404,79 @@ void haraka512_keyed_full_native(unsigned char *out, const unsigned char *in,
     memcpy(out + 24, buf + 48, 8);
 }
 
+/* Interleave two independent keyed finalizers so the scheduler can overlap
+ * eight AES states. Only word 7 is written, exactly like the single finalizer.
+ * The caller must retain both mutated CLHash keys until this call completes.
+ * The full 256-bit per-share finalizer remains the independent cold check. */
+void haraka512_keyed_x2_native(unsigned char *oa, unsigned char *ob,
+                              const unsigned char *ia, const unsigned char *ib,
+                              const uint8x16_t *ka, const uint8x16_t *kb)
+{
+    uint8x16_t a[4], b[4];
+    for (int i = 0; i < 4; ++i) {
+        a[i] = vld1q_u8(ia + 16 * i);
+        b[i] = vld1q_u8(ib + 16 * i);
+    }
+
+/* Constant trip counts; the unroll hints only make the intent explicit.
+ * Guarded so a GCC build does not emit -Wunknown-pragmas (GCC unrolls these
+ * at -O3 anyway). */
+#if defined(__clang__)
+#define HARAKA_X2_UNROLL _Pragma("clang loop unroll(full)")
 #else
+#define HARAKA_X2_UNROLL
+#endif
 
-// Fallback implementations for non-ARM64 systems
-void load_constants_native(void) {
-    // No-op on non-ARM systems
-}
+    HARAKA_X2_UNROLL
+    for (int r = 0; r < 4; ++r) {
+        HARAKA_X2_UNROLL
+        for (int j = 0; j < 2; ++j) {
+            HARAKA_X2_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                a[k] = aes_encrypt_round_native(a[k], ka[r * 8 + j * 4 + k]);
+                b[k] = aes_encrypt_round_native(b[k], kb[r * 8 + j * 4 + k]);
+            }
+        }
+        /* Apply the same MIX4 permutation independently to each chain. */
+        {
+            uint8x16_t t = unpack_lo_epi32_native(a[0], a[1]);
+            uint8x16_t u = unpack_hi_epi32_native(a[0], a[1]);
+            uint8x16_t v = unpack_lo_epi32_native(a[2], a[3]);
+            uint8x16_t w = unpack_hi_epi32_native(a[2], a[3]);
+            a[0] = unpack_hi_epi32_native(u, w);
+            a[1] = unpack_lo_epi32_native(v, t);
+            a[2] = unpack_hi_epi32_native(v, t);
+            a[3] = unpack_lo_epi32_native(u, w);
+        }
+        {
+            uint8x16_t t = unpack_lo_epi32_native(b[0], b[1]);
+            uint8x16_t u = unpack_hi_epi32_native(b[0], b[1]);
+            uint8x16_t v = unpack_lo_epi32_native(b[2], b[3]);
+            uint8x16_t w = unpack_hi_epi32_native(b[2], b[3]);
+            b[0] = unpack_hi_epi32_native(u, w);
+            b[1] = unpack_lo_epi32_native(v, t);
+            b[2] = unpack_hi_epi32_native(v, t);
+            b[3] = unpack_lo_epi32_native(u, w);
+        }
+    }
 
-void haraka256_native(unsigned char *out, const unsigned char *in) {
-    // Should never be called on non-ARM systems
-    memset(out, 0, 32);
-}
+    /* Only this state contributes to output word 7 after the last round. */
+    a[2] = aes_encrypt_round_native(a[2], ka[34]);
+    a[2] = aes_encrypt_round_native(a[2], ka[38]);
+    uint32_t outa = vgetq_lane_u32(vreinterpretq_u32_u8(a[2]), 2);
+    uint32_t ina;
+    memcpy(&ina, ia + 52, 4);
+    outa ^= ina;
+    memcpy(oa + 28, &outa, 4);
 
-void haraka512_native(unsigned char *out, const unsigned char *in) {
-    memset(out, 0, 32);
+    b[2] = aes_encrypt_round_native(b[2], kb[34]);
+    b[2] = aes_encrypt_round_native(b[2], kb[38]);
+    uint32_t outb = vgetq_lane_u32(vreinterpretq_u32_u8(b[2]), 2);
+    uint32_t inb;
+    memcpy(&inb, ib + 52, 4);
+    outb ^= inb;
+    memcpy(ob + 28, &outb, 4);
 }
-
-void haraka512_keyed_native(unsigned char *out, const unsigned char *in, const uint8x16_t *rc) {
-    memset(out, 0, 32);
-}
-
-void haraka512_keyed_full_native(unsigned char *out, const unsigned char *in, const uint8x16_t *rc) {
-    memset(out, 0, 32);
-}
+#undef HARAKA_X2_UNROLL
 
 #endif // __aarch64__

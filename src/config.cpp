@@ -1,6 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Command-line and JSON configuration handling for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * Preserves the existing compatibility surface while keeping the parsing
  * logic local to this project.
@@ -9,7 +14,9 @@
  */
 
 #include <getopt.h>
+#include <sched.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -19,13 +26,17 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include <curl/curl.h>
+
 #include "miner.h"
+#include "cpu_features.h"
 
 enum cli_option_id {
     CLI_OPT_BENCHMARK = 1005,
     CLI_OPT_CPU_AFFINITY = 1020,
     CLI_OPT_CPU_PRIORITY = 1021,
-    CLI_OPT_NICEHASH = 1022
+    CLI_OPT_NICEHASH = 1022,
+    CLI_OPT_CPU_LIST = 1023
 };
 
 // Global options (defined here, extern in miner.h)
@@ -47,9 +58,126 @@ int opt_api_port = 4068;
  * fail loudly instead of silently probing upward (see api.cpp). */
 bool opt_api_port_explicit = false;
 int opt_statsavg = 30;
-int opt_priority = 0;
+int opt_priority = -1;   /* -1 = not set: the mining threads keep the inherited priority */
 bool opt_affinity_set = false;
-unsigned long opt_affinity_mask = 0;
+
+/* The --cpu-affinity / --cpu-list selection, as wide as the topology table
+ * (MAX_CPUS): a CPU the topology scan never sees could not be pinned, and the
+ * thread would fall back to the scheduler, i.e. run OUTSIDE the selection.
+ * A plain bitmap rather than cpu_set_t keeps miner.h free of _GNU_SOURCE. */
+#define AFFINITY_MAX_CPUS MAX_CPUS
+#if AFFINITY_MAX_CPUS % 64 != 0
+#error "AFFINITY_MAX_CPUS must be a multiple of 64"
+#endif
+static uint64_t g_affinity_bits[AFFINITY_MAX_CPUS / 64];
+
+static void affinity_clear_all(void)
+{
+    memset(g_affinity_bits, 0, sizeof(g_affinity_bits));
+}
+
+static void affinity_add(int cpu)
+{
+    g_affinity_bits[cpu >> 6] |= UINT64_C(1) << (cpu & 63);
+}
+
+static bool affinity_is_empty(void)
+{
+    for (size_t i = 0; i < sizeof(g_affinity_bits) / sizeof(g_affinity_bits[0]); i++) {
+        if (g_affinity_bits[i])
+            return false;
+    }
+    return true;
+}
+
+bool miner_affinity_selected(int cpu)
+{
+    if (!opt_affinity_set || cpu < 0 || cpu >= AFFINITY_MAX_CPUS)
+        return false;
+    return (g_affinity_bits[cpu >> 6] >> (cpu & 63)) & 1;
+}
+
+int miner_affinity_count_below(int ncpu)
+{
+    int count = 0;
+    for (int cpu = 0; cpu < ncpu && cpu < AFFINITY_MAX_CPUS; cpu++)
+        count += miner_affinity_selected(cpu);
+    return count;
+}
+
+/* Selected CPUs that this system HAS: /sys/devices/system/cpu/present (a
+ * cpulist like "0-7" or "0-3,8-11": CPU numbering need not be 0..n-1). Sets
+ * *present_out to how many CPUs exist; returns -1 when the file cannot be
+ * read (the caller falls back to counting below the CPU count). */
+static int affinity_count_present(int *present_out)
+{
+    FILE *f = fopen("/sys/devices/system/cpu/present", "r");
+    char buf[CPULIST_BUF_SIZE];
+    int selected = 0, present = 0;
+
+    *present_out = 0;
+    if (!f)
+        return -1;
+    bool ok = fgets(buf, sizeof(buf), f) != NULL;
+    fclose(f);
+    if (!ok)
+        return -1;
+    const char *p = buf;
+    while (*p && *p != '\n') {
+        char *end;
+        long a = strtol(p, &end, 10), b;
+        if (end == p || a < 0)
+            return -1;
+        b = a;
+        if (*end == '-') {
+            p = end + 1;
+            b = strtol(p, &end, 10);
+            if (end == p || b < a)
+                return -1;
+        }
+        for (long cpu = a; cpu <= b && cpu < AFFINITY_MAX_CPUS; cpu++) {
+            present++;
+            selected += miner_affinity_selected((int)cpu);
+        }
+        p = end;
+        if (*p == ',')
+            p++;
+        else if (*p && *p != '\n')
+            return -1;
+    }
+    *present_out = present;
+    return selected;
+}
+
+void miner_affinity_format(char *buf, size_t len)
+{
+    size_t pos = 0;
+    int cpu = 0;
+
+    if (!buf || len == 0)
+        return;
+    buf[0] = '\0';
+    while (cpu < AFFINITY_MAX_CPUS) {
+        if (!miner_affinity_selected(cpu)) {
+            cpu++;
+            continue;
+        }
+        int last = cpu;
+        while (last + 1 < AFFINITY_MAX_CPUS && miner_affinity_selected(last + 1))
+            last++;
+        int n = last > cpu
+            ? snprintf(buf + pos, len - pos, "%s%d-%d", pos ? "," : "", cpu, last)
+            : snprintf(buf + pos, len - pos, "%s%d", pos ? "," : "", cpu);
+        if (n < 0 || (size_t)n >= len - pos) {
+            /* Truncated: say so rather than print a wrong list. */
+            if (len > 4)
+                snprintf(buf + (pos < len - 4 ? pos : len - 4), 4, "...");
+            return;
+        }
+        pos += (size_t)n;
+        cpu = last + 1;
+    }
+}
 
 // Algorithm selection
 algo_t opt_algo = ALGO_VERUS;
@@ -111,6 +239,52 @@ int miner_get_pool_timeout(int pool_index)
     return timeout > 0 ? timeout : 1;
 }
 
+/* Default thread count = the cores this device HAS, not the cores that happen
+ * to be online at launch.
+ *
+ * `_SC_NPROCESSORS_ONLN` is a trap on phones. Several SoC families register CPU
+ * hotplug as a thermal COOLING DEVICE (MediaTek's mtktscpu coolers are the
+ * documented case), so crossing a trip point OFFLINES the big cluster until it
+ * cools and then brings it back — an oscillation that runs for as long as the
+ * device is hot. Auto-detecting from the online count therefore turns startup
+ * into a lottery: launch during a parked window on a 4+4 phone and you get six
+ * threads FOREVER, because nothing re-sizes the pool when the big cores return.
+ * They then serve only as spillover targets for threads that already exist.
+ * Field-reported as "something is holding this SoC down"; reproduced here by
+ * offlining two cores before launch (6 threads) and restoring them (8).
+ *
+ * `_SC_NPROCESSORS_CONF` is the right question. On both bionic and glibc it
+ * counts the `cpuN` directories under /sys/devices/system/cpu, which persist
+ * across a hot-unplug (only the `online` flag flips), so it reports PRESENT
+ * cores. Deliberately not /sys/devices/system/cpu/possible: that one is bounded
+ * by the kernel's NR_CPUS and can name cores the hardware does not have, which
+ * would oversubscribe every thread on such a device.
+ *
+ * Cost when a core really is offline for a while: mild oversubscription, two
+ * threads sharing a core. That is close to throughput-neutral for a
+ * compute-bound kernel, and the pin round-robin already handles threads >
+ * allowed cores and says so in the log. The upside is that the moment the
+ * cluster comes back, we are already sized for it.
+ * randomx_algo.cpp has always used _SC_NPROCESSORS_CONF; this makes the rest of
+ * the miner agree with it. */
+static long detect_default_cpu_count(void)
+{
+    const long configured = sysconf(_SC_NPROCESSORS_CONF);
+    const long online = sysconf(_SC_NPROCESSORS_ONLN);
+
+    if (configured > 0 && online > 0 && configured > online) {
+        applog(LOG_INFO,
+               "%ld of %ld CPUs are offline right now (thermal core parking is "
+               "common on phones) — sizing for %ld threads so the cores are used "
+               "when they return",
+               configured - online, configured, configured);
+    }
+
+    if (configured > 0)
+        return configured;
+    return online;
+}
+
 static int normalize_thread_count(long requested, bool auto_detected)
 {
     if (requested < 1) {
@@ -157,6 +331,7 @@ static struct option g_cli_options[] = {
     { "benchmark", 0, NULL, CLI_OPT_BENCHMARK },
     { "config", 1, NULL, 'c' },
     { "cpu-affinity", 1, NULL, CLI_OPT_CPU_AFFINITY },
+    { "cpu-list", 1, NULL, CLI_OPT_CPU_LIST },
     { "cpu-priority", 1, NULL, CLI_OPT_CPU_PRIORITY },
     { "debug", 0, NULL, 'D' },
     { "help", 0, NULL, 'h' },
@@ -284,19 +459,10 @@ static void clear_configured_pool_set(void)
 
 static void derive_pool_short_url(int pool_index)
 {
-    const char *url;
-    const char *short_url;
-
     if (pool_index < 0 || pool_index >= MAX_POOLS)
         return;
 
-    url = pools[pool_index].url;
-    short_url = strstr(url, "://");
-    if (short_url)
-        short_url += 3;
-    else
-        short_url = url;
-
+    const char *short_url = pool_url_label(pools[pool_index].url);
     copy_pool_string(pools[pool_index].short_url, sizeof(pools[pool_index].short_url), short_url, "url");
 }
 
@@ -305,9 +471,14 @@ static void exit_with_usage(int status)
     if (status) {
         fprintf(stderr, "Try `%s --help' for more information.\n", PACKAGE_NAME);
     } else {
+        printf("%s %s\n%s\n\n", PRIMO_ATTRIBUTION, PACKAGE_VERSION, PRIMO_LEGAL_LINE);
         printf("Usage: %s [OPTIONS]\n", PACKAGE_NAME);
         printf("Options:\n");
-        printf("  -a, --algo=ALGO       Algorithm: verus, sha256d (BTC), scrypt (LTC), randomx (XMR)\n");
+#ifdef PRIMO_RANDOMX
+        printf("  -a, --algo=ALGO       Algorithm: verus, randomx (XMR), scrypt (LTC), sha256d (BTC)\n");
+#else
+        printf("  -a, --algo=ALGO       Algorithm: verus, scrypt (LTC), sha256d (BTC)\n");
+#endif
         printf("  -o, --url=URL         Pool URL (stratum+tcp:// or stratum+ssl:// for TLS)\n");
         printf("  -O, --userpass=U:P    Username:password pair\n");
         printf("  -u, --user=USERNAME   Wallet address + worker name\n");
@@ -318,22 +489,30 @@ static void exit_with_usage(int status)
         printf("  --benchmark           Run benchmark mode (also accepts legacy -benchmark)\n");
         printf("  -r, --retries=N       Number of retries (default: infinite)\n");
         printf("  -R, --retry-pause=N   Pause between retries in seconds (default: 30)\n");
-        printf("  -T, --timeout=N       Network timeout in seconds (default: 300)\n");
+        printf("  -T, --timeout=N       Network timeout in seconds (default: 300; a connect\n"
+               "                        attempt gives up after at most 30)\n");
         printf("  -D, --debug           Enable debug output\n");
         printf("  -P, --protocol-dump   Dump protocol messages (does not require -D)\n");
         printf("  -q, --quiet           Quiet mode\n");
         printf("  -N, --statsavg=N      Stats averaging window (default: 30)\n");
         printf("  --cpu-affinity=MASK   CPU affinity mask (-1/all, decimal, or hex like 0xf0)\n");
-        printf("  --cpu-priority=N      Process priority (0-5, default: 0)\n");
+        printf("  --cpu-list=LIST       CPUs to mine on, e.g. 1-7 or 0,2,4-6 (as taskset -c);\n"
+               "                        without -t, one thread per listed CPU\n");
+        printf("  --cpu-priority=N      Mining thread priority, 0 (lowest) to 5 (highest);\n"
+               "                        default: unchanged\n");
+#ifdef PRIMO_RANDOMX
         printf("  --nicehash            RandomX: pool owns the nonce MSB (auto when the pool\n");
         printf("                        advertises it; force only if yours does not)\n");
+#endif
         printf("  -V, --version         Show version\n");
         printf("  -h, --help            Show this help\n");
         printf("\nSupported algorithms:\n");
-        printf("  verus    - VerusHash v2.2 (VRSC)\n");
-        printf("  sha256d  - Double SHA256 (BTC, BCH)\n");
-        printf("  scrypt   - Scrypt N=1024 (LTC, DOGE)\n");
+        printf("  verus    - VerusHash v2.2 and v2.3, picked per job (VRSC)\n");
+#ifdef PRIMO_RANDOMX
         printf("  randomx  - RandomX rx/0 (XMR) — aliases: rx, rx/0, xmr, monero\n");
+#endif
+        printf("  scrypt   - Scrypt N=1024 (LTC, DOGE) — aliases: ltc, litecoin\n");
+        printf("  sha256d  - Double SHA256 (BTC, BCH) — aliases: sha256, btc, bitcoin\n");
     }
     exit(status);
 }
@@ -411,7 +590,8 @@ static int parse_pool_timeout_json(json_t *value)
         return 0;
 
     json_int_t raw = json_integer_value(value);
-    if (raw > INT_MAX) {
+    /* Both ends: a huge negative value wrapped through (int) into range. */
+    if (raw > INT_MAX || raw < 0) {
         applog(LOG_WARNING, "pool timeout %lld out of range — ignored",
                (long long)raw);
         return 0;
@@ -430,31 +610,120 @@ static bool affinity_mask_has_hex_alpha(const char *arg)
     return false;
 }
 
-static unsigned long parse_affinity_mask_argument(const char *arg)
+#define AFFINITY_STR2(x) #x
+#define AFFINITY_STR(x) AFFINITY_STR2(x)
+static const char k_affinity_too_high[] =
+    "(names CPU " AFFINITY_STR(MAX_CPUS) " or higher, beyond what this build tracks)";
+
+static void affinity_reject(const char *what, const char *arg, const char *why)
 {
-    char *end = NULL;
-    unsigned long parsed = 0;
-    int base = 0;
+    applog(LOG_ERR, "Invalid %s: %s%s%s", what, arg ? arg : "", why ? " " : "", why ? why : "");
+    exit_with_usage(1);
+}
 
-    if (!arg || !arg[0]) {
-        applog(LOG_ERR, "Invalid cpu-affinity value");
-        exit_with_usage(1);
+/* --cpu-affinity: -1/all, a decimal mask (64 bits), or a hex mask of any
+ * width up to AFFINITY_MAX_CPUS bits ("0xf0", "f0", or a server's
+ * "0xffffffffffffffffffffffffffffffff" for 128 CPUs). */
+static void parse_affinity_mask_argument(const char *arg)
+{
+    const char *what = "cpu-affinity mask";
+
+    while (arg && isspace((unsigned char)*arg))   /* strtoul skipped it; keep accepting " 0xf0" */
+        arg++;
+    if (!arg || !arg[0])
+        affinity_reject("cpu-affinity value", "", NULL);
+
+    affinity_clear_all();
+    if (!strcmp(arg, "-1") || !strcasecmp(arg, "all")) {
+        for (int cpu = 0; cpu < AFFINITY_MAX_CPUS; cpu++)
+            affinity_add(cpu);
+        return;
     }
 
-    if (!strcmp(arg, "-1") || !strcasecmp(arg, "all"))
-        return ULONG_MAX;
+    /* strtoull accepts a sign and wraps "-2" to ULLONG_MAX - 1. */
+    if (strchr(arg, '-') || strchr(arg, '+'))
+        affinity_reject(what, arg, NULL);
 
-    if (!strncasecmp(arg, "0x", 2) || affinity_mask_has_hex_alpha(arg))
-        base = 16;
-
-    errno = 0;
-    parsed = strtoul(arg, &end, base);
-    if (errno != 0 || !end || *end != '\0') {
-        applog(LOG_ERR, "Invalid cpu-affinity mask: %s", arg);
-        exit_with_usage(1);
+    if (!strncasecmp(arg, "0x", 2) || affinity_mask_has_hex_alpha(arg)) {
+        const char *digits = !strncasecmp(arg, "0x", 2) ? arg + 2 : arg;
+        size_t n = strlen(digits);
+        if (n == 0)
+            affinity_reject(what, arg, NULL);
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char c = (unsigned char)digits[n - 1 - i];
+            if (!isxdigit(c))
+                affinity_reject(what, arg, NULL);
+            const int nibble = isdigit(c) ? c - '0' : tolower(c) - 'a' + 10;
+            for (int bit = 0; bit < 4; bit++) {
+                if (!(nibble & (1 << bit)))
+                    continue;
+                const size_t cpu = i * 4 + (size_t)bit;
+                if (cpu >= AFFINITY_MAX_CPUS)
+                    affinity_reject(what, arg, k_affinity_too_high);
+                affinity_add((int)cpu);
+            }
+        }
+    } else {
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(arg, &end, 10);   /* never base 0: "010" is not octal 8 */
+        if (errno != 0 || !end || *end != '\0')
+            affinity_reject(what, arg, NULL);
+        for (int cpu = 0; cpu < 64; cpu++) {
+            if ((parsed >> cpu) & 1ULL)
+                affinity_add(cpu);
+        }
     }
+    if (affinity_is_empty())
+        affinity_reject(what, arg, "(selects no CPU)");
+}
 
-    return parsed;
+/* --cpu-list: CPU numbers and ranges, taskset -c style: "1-7", "0,2,4-6". */
+static void parse_cpu_list_argument(const char *arg)
+{
+    const char *what = "cpu-list";
+
+    while (arg && isspace((unsigned char)*arg))
+        arg++;
+    const char *p = arg;
+    if (!arg || !arg[0])
+        affinity_reject(what, "", "(empty)");
+
+    affinity_clear_all();
+    while (*p) {
+        char *end = NULL;
+        if (!isdigit((unsigned char)*p))
+            affinity_reject(what, arg, NULL);
+        errno = 0;
+        unsigned long first = strtoul(p, &end, 10);
+        unsigned long last = first;
+        if (errno != 0)
+            affinity_reject(what, arg, NULL);
+        p = end;
+        if (*p == '-') {
+            p++;
+            if (!isdigit((unsigned char)*p))
+                affinity_reject(what, arg, NULL);
+            errno = 0;
+            last = strtoul(p, &end, 10);
+            if (errno != 0)
+                affinity_reject(what, arg, NULL);
+            p = end;
+            if (last < first)
+                affinity_reject(what, arg, "(a range must go up, e.g. 1-7)");
+        }
+        if (last >= AFFINITY_MAX_CPUS)
+            affinity_reject(what, arg, k_affinity_too_high);
+        for (unsigned long cpu = first; cpu <= last; cpu++)
+            affinity_add((int)cpu);
+        if (*p == ',') {
+            p++;
+            if (!*p)
+                affinity_reject(what, arg, NULL);
+        } else if (*p) {
+            affinity_reject(what, arg, NULL);
+        }
+    }
 }
 
 static void reset_getopt_state(void)
@@ -702,7 +971,11 @@ static void apply_option(int key, const char *arg)
     case 'a':
         if (!parse_algorithm_name(arg, &parsed_algo)) {
             applog(LOG_ERR, "Unknown algorithm: %s", arg);
-            applog(LOG_ERR, "Supported: verus, sha256d, scrypt, randomx");
+#ifdef PRIMO_RANDOMX
+            applog(LOG_ERR, "Supported: verus, randomx, scrypt, sha256d");
+#else
+            applog(LOG_ERR, "Supported: verus, scrypt, sha256d (this build has no randomx)");
+#endif
             exit_with_usage(1);
         }
         opt_algo = parsed_algo;
@@ -736,7 +1009,7 @@ static void apply_option(int key, const char *arg)
             if (cli_url_seen && strcmp(pool_defaults.url, arg) != 0) {
                 applog(LOG_WARNING,
                        "Multiple -o/--url options given; using the last one (%s). "
-                       "For failover pools use a config.json \"pools\" array.", arg);
+                       "For failover pools use a config.json \"pools\" array.", pool_url_log(arg).s);
             }
             cli_url_seen = true;
         }
@@ -800,6 +1073,8 @@ static void apply_option(int key, const char *arg)
         break;
     case 'V':
         printf("%s %s\n", PACKAGE_NAME, PACKAGE_VERSION);
+        printf("%s\n", PRIMO_ATTRIBUTION);
+        printf("%s\n", PRIMO_LEGAL_LINE);
         printf("Built for ARM Cortex-A53-tuned native NEON optimizations\n");
         exit(0);
     case 'h':
@@ -811,7 +1086,11 @@ static void apply_option(int key, const char *arg)
         opt_nicehash = true;
         break;
     case CLI_OPT_CPU_AFFINITY:
-        opt_affinity_mask = parse_affinity_mask_argument(arg);
+        parse_affinity_mask_argument(arg);
+        opt_affinity_set = true;
+        break;
+    case CLI_OPT_CPU_LIST:
+        parse_cpu_list_argument(arg);
         opt_affinity_set = true;
         break;
     case CLI_OPT_CPU_PRIORITY:
@@ -824,6 +1103,42 @@ static void apply_option(int key, const char *arg)
         break;
     default:
         exit_with_usage(1);
+    }
+}
+
+/* A pool's "resolve" list: IP literals only (they reach CURLOPT_RESOLVE); any
+ * other entry is dropped with a warning. */
+static void apply_pool_resolve(json_t *list, size_t pool_index)
+{
+    char *out = pools[pool_index].resolve;
+    size_t len = sizeof(pools[pool_index].resolve), pos = 0;
+    size_t i;
+    json_t *entry;
+
+    out[0] = '\0';
+    if (!list)
+        return;
+    if (!json_is_array(list)) {
+        applog(LOG_WARNING, "config: pools[%zu].resolve is not a list of addresses — ignored", pool_index);
+        return;
+    }
+    json_array_foreach(list, i, entry) {
+        const char *ip = json_string_value(entry);
+        unsigned char buf[sizeof(struct in6_addr)];
+        bool v4 = ip && inet_pton(AF_INET, ip, buf) == 1;
+        bool v6 = ip && !v4 && inet_pton(AF_INET6, ip, buf) == 1;
+        if (!v4 && !v6) {
+            applog(LOG_WARNING, "config: pools[%zu].resolve[%zu] is not an IP address — ignored",
+                   pool_index, i);
+            continue;
+        }
+        int n = snprintf(out + pos, len - pos, v6 ? "%s[%s]" : "%s%s", pos ? "," : "", ip);
+        if (n < 0 || (size_t)n >= len - pos) {
+            out[pos] = '\0';
+            applog(LOG_WARNING, "config: pools[%zu].resolve is too long — the rest is ignored", pool_index);
+            break;
+        }
+        pos += (size_t)n;
     }
 }
 
@@ -871,6 +1186,9 @@ static void apply_configured_pool(json_t *pool_config, size_t pool_index)
 
     pools[pool_index].disabled = parse_json_boolish(disabled);
     pools[pool_index].timeout = parse_pool_timeout_json(timeout);
+    apply_pool_resolve(json_object_get(pool_config, "resolve"), pool_index);
+    snprintf(pools[pool_index].resolve_url, sizeof(pools[pool_index].resolve_url), "%s",
+             pools[pool_index].url);
     register_pool_index((int)pool_index);
 }
 
@@ -882,9 +1200,16 @@ static void apply_json_scalar_option(const struct option *option, json_t *value)
     }
 
     if (option->has_arg && json_is_integer(value)) {
+        json_int_t raw = json_integer_value(value);
+        /* A mask is a bit set, not a count: bits 31+ are valid there. */
+        if (option->val == CLI_OPT_CPU_AFFINITY && raw >= 0) {
+            char mask[24];
+            snprintf(mask, sizeof(mask), "%lld", (long long)raw);
+            apply_option(option->val, mask);
+            return;
+        }
         /* Range-check BEFORE narrowing: (int)4294967297 would silently
          * become 1 (e.g. "threads") instead of being rejected. */
-        json_int_t raw = json_integer_value(value);
         if (raw < INT_MIN || raw > INT_MAX) {
             applog(LOG_ERR, "Invalid value for %s: %lld (out of range)",
                    option->name, (long long)raw);
@@ -896,8 +1221,13 @@ static void apply_json_scalar_option(const struct option *option, json_t *value)
         return;
     }
 
-    if (!option->has_arg && json_is_true(value))
+    if (!option->has_arg && json_is_true(value)) {
         apply_option(option->val, "");
+        return;
+    }
+    if (!option->has_arg && json_is_false(value))
+        return;
+    applog(LOG_WARNING, "config: \"%s\" has the wrong type — ignored", option->name);
 }
 
 static void apply_config_object(json_t *config)
@@ -919,15 +1249,40 @@ static void apply_config_object(json_t *config)
         apply_json_scalar_option(option, value);
     }
 
+    /* A key that is no option is ignored, but said so: a typo ("thread",
+     * "cpu_list") or an unsupported ccminer key used to be dropped silently,
+     * while the same mistake on the command line stops the miner. */
+    const char *key;
+    json_t *unused;
+    json_object_foreach(config, key, unused) {
+        bool known = !strcmp(key, "pools");
+        for (int option_index = 0; !known && g_cli_options[option_index].name; option_index++)
+            known = !strcmp(key, g_cli_options[option_index].name);
+        if (!known) {
+            char shown[64];
+            snprintf(shown, sizeof(shown), "%s", key);
+            for (char *c = shown; *c; c++)
+                if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                    *c = '?';
+            applog(LOG_WARNING, "config: unknown key \"%s\" ignored", shown);
+        }
+    }
+    (void)unused;
+
     json_t *pools_arr = json_object_get(config, "pools");
     if (pools_arr && json_is_array(pools_arr)) {
         size_t pool_count = json_array_size(pools_arr);
         if (pool_count > 0)
             config_uses_pool_array = true;
+        if (pool_count > MAX_USER_POOLS)
+            applog(LOG_WARNING, "config: %zu pools given, only the first %d are used",
+                   pool_count, MAX_USER_POOLS);
         for (size_t pool_index = 0; pool_index < pool_count && pool_index < MAX_USER_POOLS; pool_index++) {
             json_t *pool_config = json_array_get(pools_arr, pool_index);
-            if (!json_is_object(pool_config))
+            if (!json_is_object(pool_config)) {
+                applog(LOG_WARNING, "config: pools[%zu] is not an object — skipped", pool_index);
                 continue;
+            }
 
             apply_configured_pool(pool_config, pool_index);
         }
@@ -940,6 +1295,85 @@ static void normalize_legacy_arguments(int argc, char *argv[])
         if (argv[arg_index] && strcmp(argv[arg_index], "-benchmark") == 0)
             argv[arg_index] = (char *)"--benchmark";
     }
+}
+
+/* Why a pool URL cannot work, or NULL when it can. Checked once at startup
+ * so a typo stops the miner with a clear message instead of failing every
+ * connect attempt forever. The connect path hands "http(s)" + everything
+ * from "://" on to libcurl, so the check is libcurl's own URL parser on
+ * exactly that string: whatever connects today still starts. A missing
+ * port and an unknown scheme are not errors (libcurl dials 80/443, the
+ * scheme only picks TLS), so they set warnings instead. */
+static const char *pool_url_problem(const char *url, bool *unknown_scheme, bool *no_port)
+{
+    static const char *const kSchemes[] = {
+        "stratum+tcp", "stratum+ssl", "stratum+tcps", "ssl", "tls", "tcp",
+    };
+    static const char *const kTlsSchemes[] = { "stratum+ssl", "stratum+tcps", "ssl", "tls" };
+    const char *sep = strstr(url, "://");
+    size_t scheme_len;
+    bool tls = false;
+    char curl_form[sizeof(((struct pool_infos *)0)->url) + 8];
+    const char *why = NULL;
+
+    *unknown_scheme = false;
+    *no_port = false;
+    if (!sep)
+        return "has no scheme (write stratum+tcp://host:port, or stratum+ssl:// for TLS)";
+    scheme_len = (size_t)(sep - url);
+    *unknown_scheme = true;
+    for (size_t i = 0; i < sizeof(kSchemes) / sizeof(kSchemes[0]); i++)
+        if (scheme_len == strlen(kSchemes[i]) && strncasecmp(url, kSchemes[i], scheme_len) == 0)
+            *unknown_scheme = false;
+    for (size_t i = 0; i < sizeof(kTlsSchemes) / sizeof(kTlsSchemes[0]); i++)
+        if (scheme_len == strlen(kTlsSchemes[i]) && strncasecmp(url, kTlsSchemes[i], scheme_len) == 0)
+            tls = true;
+    snprintf(curl_form, sizeof(curl_form), "%s%s", tls ? "https" : "http", sep);
+
+    CURLU *u = curl_url();
+    if (!u)
+        return NULL;   /* out of memory: let the connect path report it */
+    char *port = NULL;
+    if (curl_url_set(u, CURLUPART_URL, curl_form, 0) != CURLUE_OK) {
+        why = "is not a valid URL (check the host, the port and any user:password@)";
+    } else {
+        CURLUcode rc = curl_url_get(u, CURLUPART_PORT, &port, 0);
+        if (rc == CURLUE_NO_PORT)
+            *no_port = true;
+        else if (rc != CURLUE_OK || !port || atol(port) < 1)
+            why = "has a port outside 1-65535";
+    }
+    curl_free(port);
+    curl_url_cleanup(u);
+    return why;
+}
+
+static void validate_pool_urls(void)
+{
+    bool bad = false;
+
+    for (int i = 0; i < num_pools && i < MAX_USER_POOLS; i++) {
+        const char *url = pools[i].url;
+        bool unknown_scheme, no_port;
+        const char *why;
+
+        if (!pools[i].configured || pools[i].disabled || !url[0])
+            continue;
+        why = pool_url_problem(url, &unknown_scheme, &no_port);
+        if (why) {
+            applog(LOG_ERR, "Pool %d URL \"%s\" %s", i + 1, pool_url_log(url).s, why);
+            bad = true;
+            continue;
+        }
+        if (unknown_scheme)
+            applog(LOG_WARNING, "Pool %d URL \"%s\": unknown scheme, connecting with plain TCP "
+                   "(stratum+tcp:// is the usual one, stratum+ssl:// for TLS)", i + 1, pool_url_log(url).s);
+        if (no_port)
+            applog(LOG_WARNING, "Pool %d URL \"%s\" has no port: connecting to the web default "
+                   "(443 with TLS, else 80); pools usually list theirs, e.g. :3333", i + 1, pool_url_log(url).s);
+    }
+    if (bad)
+        exit(1);
 }
 
 static void ensure_cli_pool_is_registered(void)
@@ -994,9 +1428,66 @@ void parse_cmdline(int argc, char *argv[])
     }
     cli_parse_phase = false;
 
-    if (opt_n_threads == 0)
-        opt_n_threads = normalize_thread_count(sysconf(_SC_NPROCESSORS_ONLN), true);
-    else
+    /* The selected CPUs this system has: counted against the PRESENT list
+     * (numbering can be sparse), else below the CPU count. */
+    int present_cpus = 0;
+    int selected_present = -1;
+    if (opt_affinity_set) {
+        selected_present = affinity_count_present(&present_cpus);
+        if (selected_present < 0) {
+            const long detected = detect_default_cpu_count();
+            present_cpus = detected > 0 ? (int)detected : 0;
+            selected_present = present_cpus > 0 ? miner_affinity_count_below(present_cpus) : -1;
+        }
+    }
+    if (opt_affinity_set) {
+        char selection[CPULIST_BUF_SIZE];
+        miner_affinity_format(selection, sizeof(selection));
+        applog(LOG_INFO, "CPU selection: %s", selection);
+        /* A selection naming no CPU of this system mined on every CPU,
+         * unpinned -- including the ones the user meant to keep free. */
+        if (selected_present == 0) {
+            applog(LOG_ERR, "None of the selected CPUs (%s) exists on this system (%d CPUs)",
+                   selection, present_cpus);
+            exit(1);
+        }
+#if defined(__linux__) && !defined(__ANDROID__)
+        /* A static grant (taskset, a container cpuset) that holds none of
+         * them: refuse too -- it will not change. Android's grant does change
+         * with the screen state; there a thread waits for a selected CPU. */
+        const char *dynamic_hook = getenv("PRIMO_TEST_DYNAMIC_CPUSET");
+        cpu_set_t granted;
+        if (!(dynamic_hook && dynamic_hook[0] == '1') &&
+            sched_getaffinity(0, sizeof(granted), &granted) == 0) {
+            bool any = false;
+            for (int cpu = 0; cpu < CPU_SETSIZE && !any; cpu++)
+                any = CPU_ISSET(cpu, &granted) && miner_affinity_selected(cpu);
+            if (!any) {
+                applog(LOG_ERR, "None of the selected CPUs (%s) is available to this process "
+                       "(taskset or a cpuset excludes them)", selection);
+                exit(1);
+            }
+        }
+#endif
+    }
+
+    if (opt_n_threads == 0) {
+        const long detected = detect_default_cpu_count();
+        /* With a CPU selection and no -t, one thread per selected CPU: the
+         * all-core default would stack several threads on each chosen core. */
+        const int selected = selected_present > 0 ? selected_present : 0;
+        if (selected > 0 && selected < detected) {
+            applog(LOG_INFO, "%d CPU(s) selected — starting %d miner thread(s) (-t overrides)",
+                   selected > MAX_THREADS ? MAX_THREADS : selected,
+                   selected > MAX_THREADS ? MAX_THREADS : selected);
+            if (selected > MAX_THREADS)
+                applog(LOG_WARNING, "%d CPUs selected, clamping miner threads to %d",
+                       selected, MAX_THREADS);
+            opt_n_threads = normalize_thread_count(selected, false);
+        } else {
+            opt_n_threads = normalize_thread_count(detected, true);
+        }
+    } else
         opt_n_threads = normalize_thread_count(opt_n_threads, false);
 
     ensure_cli_pool_is_registered();
@@ -1014,6 +1505,7 @@ void parse_cmdline(int argc, char *argv[])
         applog(LOG_ERR, "No enabled pool URL specified");
         exit_with_usage(1);
     }
+    validate_pool_urls();
 
     miner_set_current_pool_index(key);
 }

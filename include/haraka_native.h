@@ -1,4 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+ * Copyright (C) 2026 PrimoLab (primolab.dev), for the changes and
+ * additions described below.
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Haraka v2 — ARM AES implementation interface. The permutation core is a
  * translation of the Haraka v2 reference implementation, Copyright (c)
  * 2016 kste (MIT); keyed variants follow the VerusHash construction,
@@ -24,6 +31,10 @@ void haraka256_native(unsigned char *out, const unsigned char *in);
 
 // Haraka512 variants
 void haraka512_native(unsigned char *out, const unsigned char *in);
+/* Paired truncated finalizer: writes bytes 28..31 of each output only. */
+void haraka512_keyed_x2_native(unsigned char *out_a, unsigned char *out_b,
+                              const unsigned char *in_a, const unsigned char *in_b,
+                              const uint8x16_t *key_a, const uint8x16_t *key_b);
 void haraka512_keyed_native(unsigned char *out, const unsigned char *in, const uint8x16_t *rc);
 /* Full 32-byte output variant of the keyed finalizer. Cold path only —
  * scanhash_verus uses it to resolve a candidate that passed the truncated

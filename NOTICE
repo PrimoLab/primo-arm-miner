@@ -1,14 +1,65 @@
 Primo ARM Miner
-Copyright (C) 2026 primo-arm-miner contributors
+Copyright (C) 2026 PrimoLab (primolab.dev)
 
 This project is distributed under the GNU General Public License,
-version 3 or any later version. See the LICENSE file for the full text.
+version 3 or any later version, with the additional terms below. See the
+LICENSE file for the full text of the licence.
+
+Additional terms under section 7 of the GNU GPL version 3
+---------------------------------------------------------
+As permitted by section 7 of the GNU General Public License version 3, the
+following additional terms apply to the material in this program that is
+copyrighted by PrimoLab. They do not apply to third-party material that
+carries its own licence (listed further down in this file).
+
+ a) Author attribution (section 7(b)). When conveying copies or
+    modified versions that contain PrimoLab material, in source or object
+    form, you must preserve:
+     - the copyright, licence and SPDX notices in that material and in this
+       NOTICE file; and
+     - the author attribution "Primo ARM Miner by PrimoLab (primolab.dev)"
+       in that material and in the Appropriate Legal Notices displayed by
+       works containing it. In this program those are the output of
+       --version and --help, the line the miner prints when it starts, and
+       the About screen of the Android app.
+    A modified version may identify itself separately in those notices, as
+    long as the attribution still clearly identifies the origin of the
+    PrimoLab material.
+
+ b) Modified versions (section 7(c)). A modified version must be marked
+    as changed from the original in a reasonable way, for example by a
+    different version string and a statement in its Appropriate Legal
+    Notices that it is a modified version of Primo ARM Miner. It must not
+    be presented as the original program, nor as released, endorsed or
+    supported by PrimoLab.
+
+ c) Names (section 7(e)). This licence grants no rights under trademark
+    law to use the names "Primo ARM Miner", "PrimoLab" or "primolab.dev".
+    This does not prohibit factual attribution that identifies the origin
+    of the material, including the attribution required by term a).
+
+The GPL's own disclaimer of warranty and limitation of liability apply to
+the whole program.
 
 The project contains substantial original work by primo-arm-miner
 contributors and also has known development ancestry from earlier
 GPL-licensed mining software used as reference and integration harnesses,
 including ccminer (via the oink70 ARM fork and the ccminer_arm_cc1
 development harness) and cpuminer-opt-26.1.
+
+In version 1.1.1 the stratum helpers and the Verus scanner glue that came
+from that software were re-implemented from written behaviour specifications,
+without access to the earlier code. Earlier releases contain code under these
+notices, and their compatibility surface (record layouts, option and API
+names) remains in this tree:
+ - cpuminer and ccminer stratum and utility code (util.cpp): Copyright 2010
+   Jeff Garzik, Copyright 2012-2014 pooler, Copyright 2014 ccminer team
+   (GNU GPL version 2 or any later version).
+ - Equihash stratum code (equi/equi-stratum.cpp): tpruvot@github, 2017,
+   in part under GPLv3 (releases up to 1.1.0).
+ - Verus scanner code (verus/verusscan.cpp) from the oink70 ccminer fork
+   (GPLv3; releases up to 1.1.0).
+PROVENANCE.md has the details.
 
 Current releases should be treated conservatively as GPL-covered
 distributions. See PROVENANCE.md for a summary of known file ancestry and
@@ -19,17 +70,57 @@ upstream ancestry, whose notices must be preserved in redistribution:
  - Verus CLHash variant: Copyright (c) 2018 Michael Toutonghi, based on
    CLHash, Copyright (c) 2017, 2018 Daniel Lemire and Owen Kaser
    (Apache License 2.0; text retained at LICENSES/Apache-2.0.txt).
- - Haraka v2: Copyright (c) 2016 kste (MIT License).
- - VerusHash construction: Copyright (c) 2018 The Verus Developers
-   (MIT License).
+ - Haraka v2: Copyright (c) 2016 kste (MIT License; text retained at
+   LICENSES/MIT-Haraka.txt).
+ - VerusHash construction (key generation, half-hash and finalization
+   flow): Copyright (c) 2018 Michael Toutonghi and Copyright (c) 2018,
+   2023 The Verus Developers (MIT License; text retained at
+   LICENSES/MIT-VerusHash.txt).
 
 Third-party copyright and license notices that remain in specific files,
-such as src/algorithm/scrypt.h (Colin Percival), must be preserved in
-redistribution. src/algorithm/sha256_neon.c credits public-domain work by
-Jeffrey Walton (noloader/SHA-Intrinsics).
+such as src/algorithm/scrypt.h (Colin Percival, BSD 2-clause; text retained
+at LICENSES/BSD-2-Clause-scrypt.txt), must be preserved in redistribution. The ARMv8 SHA-256 transforms in
+src/algorithm/sha256_neon.c are based on SHA-Intrinsics by Jeffrey Walton
+(noloader), placed in the public domain.
 
 The RandomX hashing library (third_party/RandomX/, BSD 3-Clause,
-Copyright (c) tevador and The Monero Project) is vendored unmodified;
-its LICENSE file must be preserved in redistribution (text also
-retained at LICENSES/BSD-3-Clause-RandomX.txt so binary packages
-that ship the LICENSES/ directory satisfy this).
+Copyright (c) 2018-2019 tevador, Copyright (c) 2014-2019 The Monero
+Project; ARM64 JIT compiler Copyright (c) 2019 SChernykh) is vendored
+unmodified; its LICENSE file must be preserved in redistribution (text
+also retained at LICENSES/BSD-3-Clause-RandomX.txt so binary packages
+that ship the LICENSES/ directory satisfy this). Its Argon2 and BLAKE2
+code is used under CC0 (Copyright 2015 Daniel Dinu, Dmitry Khovratovich,
+Jean-Philippe Aumasson and Samuel Neves; CC0 1.0 Universal text:
+LICENSES/CC0-1.0.txt).
+
+Components included in binary distributions
+-------------------------------------------
+Depending on the package, the following third-party components are linked
+into or shipped with the binaries. Their license texts are in LICENSES/
+(inside the APK: assets/licenses/).
+
+ - libcurl (Android APK: version 8.11.1, statically linked).
+   Copyright (c) 1996 - 2024, Daniel Stenberg and many contributors.
+   curl license: LICENSES/curl.txt.
+ - Jansson (Android APK: version 2.14, statically linked).
+   Copyright (c) 2009-2020 Petri Lehtinen. MIT License:
+   LICENSES/MIT-jansson.txt.
+ - Mbed TLS (Android APK: version 3.6.2, statically linked).
+   Copyright The Mbed TLS Contributors. Used under the Apache License 2.0
+   (Mbed TLS is dual-licensed Apache-2.0 OR GPL-2.0-or-later):
+   LICENSES/Apache-2.0.txt.
+ - LLVM libc++ (libc++_shared.so, shipped in the APK and used by the
+   Termux build), LLVM libunwind and compiler-rt builtins (statically
+   linked into the Android builds). Copyright the LLVM Project
+   contributors. Apache License 2.0 with LLVM Exceptions:
+   LICENSES/Apache-2.0-WITH-LLVM-exception.txt.
+ - Kotlin Standard Library (Android APK). Copyright 2010-2024 JetBrains
+   s.r.o. and Kotlin Programming Language contributors. Apache License
+   2.0: LICENSES/Apache-2.0.txt.
+ - Material Design icons (Android APK: the settings, info, log and share
+   icons). Copyright Google LLC. Apache License 2.0:
+   LICENSES/Apache-2.0.txt.
+
+The Linux and Termux command-line builds link libcurl and Jansson
+dynamically from the operating system's packages; those packages carry
+their own license files.

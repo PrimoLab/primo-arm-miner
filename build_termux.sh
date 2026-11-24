@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PrimoLab (primolab.dev)
+# Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+# version 3 apply to this file: see the NOTICE file.
+
 # Build primo-arm-miner natively in Termux on Android.
 # Run from the repo root: bash build_termux.sh
 set -euo pipefail
@@ -20,7 +25,7 @@ info "Installing build dependencies..."
 # packages are already installed.  --no-upgrade prevents apt trying to fetch a
 # newer version that the mirror may not carry yet.
 pkg update -y || info "pkg update failed (stale mirror?) — continuing with cached index"
-pkg install -y --no-upgrade clang lld make curl libjansson openssl
+pkg install -y --no-upgrade clang lld make cmake curl libjansson   # cmake: the RandomX sub-build
 
 # ── Resolve compiler ──────────────────────────────────────────────────────────
 #
@@ -94,14 +99,19 @@ if [ -n "${CLANG_PREFIX:-}" ]; then
     # lld never pulls Termux's static libunwind.a. On devices whose platform
     # libc++.so does not export the unwinder the binary then dies at exec with
     #   CANNOT LINK EXECUTABLE: cannot locate symbol "_Unwind_Resume"
-    # (field report, CupofX, 2026-07-28 — affected every release since 1.0.7).
+    # (field report, 2026-07-28 — affected every release since 1.0.7).
     # Dropping the implicit -lc++ makes libunwind.a link in statically and
     # leaves libc++_shared.so as the only C++ runtime. Verify after any change
     # to this link line:
     #   readelf -d primo-arm-miner | grep NEEDED        # must NOT list libc++.so
     #   readelf --dyn-syms -W primo-arm-miner | grep _Unwind   # must be empty
-    [ -f "$TERMUX_USR/lib/libc++_shared.so" ] && \
+    if [ -f "$TERMUX_USR/lib/libc++_shared.so" ]; then
         LINK_EXTRA="$LINK_EXTRA -nostdlib++ -lc++_shared"
+    else
+        # Load-bearing (see above): without it the binary can die at exec.
+        info "WARNING: $TERMUX_USR/lib/libc++_shared.so not found -- linking WITHOUT -nostdlib++;"
+        info "         check the result with: readelf -d primo-arm-miner | grep NEEDED"
+    fi
 
     # Single wrapper: clang-16 for both compile and link.
     # Keep -L/-Wl flags out of compile-only steps to avoid "unused arg" noise.
@@ -158,11 +168,14 @@ info "Detected clang $CLANG_MAJOR"
 #                       A53 erratum, so skip the NOP overhead. The default
 #                       rk3588 PROFILE is kept on purpose (NOT generic): its A76
 #                       asm helpers measurably help even on the Mongoose M4.
-#   PRIMO_EXTRA_C{,XX}FLAGS  append -Ofast (over -O3) and -falign-functions=32
-#                       (over 16). Both are washes vs -O3/16 on Android in A/B
-#                       tests, but kept so this build is byte-equivalent to the
-#                       previous sed-patched one. align=64 wastes I-cache; 32
-#                       suits the -fno-unroll-loops haraka/clhash loops.
+#   No extra optimisation flags: the Makefile's -O3 / -falign-functions=16,
+#                       the same as the APK's libprimo.so (android/
+#                       build_native_termux.sh). This build used to add -Ofast
+#                       -falign-functions=32; measured on every phone core type
+#                       (APK pipeline, Verus, 2026-11-09) that was no gain
+#                       anywhere (Mongoose M4 -0.05% in a long re-check; an
+#                       earlier S10+ test: a wash), so the CLI now builds what
+#                       the APK ships.
 #
 # Do NOT bump -march to armv8.2-a: v8.2 implies v8.1 LSE, so clang hardcodes
 # ldadd/cas/swp atomics that SIGILL on ARMv8.0 cores the moment mining threads
@@ -172,8 +185,6 @@ info "Detected clang $CLANG_MAJOR"
 
 [ "$CLANG_MAJOR" -ge 13 ] || die "clang 13+ required (need -ffinite-loops); detected clang $CLANG_MAJOR"
 
-TERMUX_EXTRA_OPT="-Ofast -falign-functions=32"
-
 # ── Build ─────────────────────────────────────────────────────────────────────
 
 JOBS=$(nproc 2>/dev/null || echo 4)
@@ -182,9 +193,7 @@ info "Building with $JOBS parallel jobs (Android make-variable overrides, repo M
 make clean
 make -j"$JOBS" \
     CC="$CLANG_BIN" CXX="$CLANGXX_BIN" PRIMO_LINKER="$LLD_BIN" \
-    PRIMO_A53_ERRATA=0 \
-    PRIMO_EXTRA_CFLAGS="$TERMUX_EXTRA_OPT" \
-    PRIMO_EXTRA_CXXFLAGS="$TERMUX_EXTRA_OPT"
+    PRIMO_A53_ERRATA=0
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 

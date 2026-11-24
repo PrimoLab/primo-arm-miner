@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 PrimoLab (primolab.dev)
+  Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+  version 3 apply to this file: see the NOTICE file.
+-->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.primolab.miner"
-    android:versionCode="5"
-    android:versionName="1.1.0">
+    android:versionCode="6"
+    android:versionName="1.1.1">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

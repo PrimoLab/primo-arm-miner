@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #ifndef RANDOMX_ALGO_H
 #define RANDOMX_ALGO_H
 
@@ -12,7 +18,7 @@ struct work;
 
 /*
  * RandomX (Monero rx/0) algorithm runtime — wraps the vendored reference
- * library (third_party/RandomX, BSD-3). See docs/RANDOMX_M2_PLAN.md.
+ * library (third_party/RandomX, BSD-3). See docs/INTERNALS.md.
  *
  * Nonce convention: the 4-byte nonce lives at BYTE offset 39 of the hashing
  * blob (not word-aligned). The miner's per-thread nonce COUNTER therefore
@@ -51,11 +57,26 @@ struct work;
 int randomx_init_runtime(int n_threads);
 void randomx_cleanup_runtime(void);
 
+/* For the API's meminfo: returns 0 while the runtime is down, 1 in light
+ * mode, 2 in fast mode. *bytes = cache + dataset (fast mode) + one 2 MiB
+ * scratchpad per mining thread; *large_pages = the mode's big allocation
+ * (dataset in fast mode, cache in light mode) sits on 2 MiB pages.
+ * Lock-free: g_rx_lock is held through a ~14 s dataset rebuild, which the
+ * API thread must not wait out. */
+int randomx_memory_info(unsigned long long *bytes, int *large_pages);
+
 /* Set the RandomX key (Monero seed_hash). Triggers cache (+ dataset in fast
- * mode) re-initialization on change. Phase A: benchmark uses a built-in key
- * when this was never called. NOT yet safe to call while scanhash threads
- * are mid-chunk (Phase B adds the pause-and-rekey protocol). */
+ * mode) re-initialization on change; the benchmark uses a built-in key when
+ * this was never called. Safe while scanhash threads run: a change bumps the
+ * work generation and waits (up to 2 s) for in-flight hashes to drain before
+ * rebuilding in place. */
 void randomx_set_seed(const void *seed, size_t seed_len);
+
+/* Benchmark: apply the built-in key (cache, and the dataset in fast mode) now,
+ * before the benchmark's clock starts. Left to the first scanhash call, the
+ * ~14 s dataset build ran inside the timed region and every reported rate was
+ * diluted by it. A no-op once any key has been applied. */
+void randomx_prepare_benchmark(void);
 
 int scanhash_randomx(int thr_id, struct work *work, uint32_t max_hashes,
                      unsigned long *hashes_done);

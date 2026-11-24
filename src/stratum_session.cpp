@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +41,11 @@ static int stratum_find_next_pool_index(int current_pool_index)
     return current_pool_index;
 }
 
+static bool stratum_take_reconnect_request(struct stratum_ctx *sctx)
+{
+    return __atomic_exchange_n(&sctx->reconnect_requested, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
 static bool stratum_switch_to_pool(struct pool_infos **pool_io, struct stratum_ctx **sctx_io,
                                    int next_pool_index, const char *reason)
 {
@@ -48,16 +59,26 @@ static bool stratum_switch_to_pool(struct pool_infos **pool_io, struct stratum_c
     if (strncmp(reason, "dev fee", 7) == 0) {
         /* Scheduled dev fee switch, not a failure — keep the log calm. */
         if (opt_debug)
-            applog(LOG_DEBUG, "Pool switch to %s (%s)", pools[next_pool_index].url, reason);
+            applog(LOG_DEBUG, "Pool switch to %s (%s)", pool_url_log(pools[next_pool_index].url).s, reason);
     } else {
         applog(LOG_WARNING, "Failing over from %s to %s (%s)",
-               current_pool->url, pools[next_pool_index].url, reason);
+               pool_url_log(current_pool->url).s, pool_url_log(pools[next_pool_index].url).s, reason);
     }
 
     stratum_thread_active_store(current_sctx, 0);
 
     *pool_io = &pools[next_pool_index];
     *sctx_io = &(*pool_io)->stratum;
+    /* The pool we switch TO is disconnected (one service thread serves one
+     * pool at a time), so a reconnect request on it is stale. A mining
+     * thread's submit-recovery path can raise one on a pool just switched
+     * away from: it passed the authenticated check before the disconnect,
+     * then reaped a timed-out submit (seen around a dev-fee slice). Left
+     * set, the next session on that pool would exit its message loop on
+     * entry and reconnect at once — a wasted connect+handshake of user
+     * time. A client.reconnect redirect is not lost: stratum_reconnect
+     * already rewrote sctx->url, which the next connect uses. */
+    stratum_take_reconnect_request(*sctx_io);
     stratum_thread_active_store(*sctx_io, 1);
     miner_set_current_pool_index(next_pool_index);
 
@@ -77,7 +98,7 @@ static bool stratum_wait_before_retry(const char *reason, int retry_count)
 {
     if (opt_retries >= 0 && retry_count > opt_retries) {
         applog(LOG_ERR, "%s, retry limit reached (%d)", reason, opt_retries);
-        miner_request_abort();
+        miner_request_abort_failure();
         return false;
     }
 
@@ -94,11 +115,6 @@ static bool stratum_wait_before_retry(const char *reason, int retry_count)
     return !miner_should_abort();
 }
 
-static bool stratum_take_reconnect_request(struct stratum_ctx *sctx)
-{
-    return __atomic_exchange_n(&sctx->reconnect_requested, 0, __ATOMIC_ACQ_REL) != 0;
-}
-
 static bool stratum_handle_disconnected_session(struct pool_infos **pool_io, struct stratum_ctx **sctx_io,
                                                 int *retry_count, int *retry_cycle_start_pool_index,
                                                 const char *failover_reason,
@@ -106,6 +122,13 @@ static bool stratum_handle_disconnected_session(struct pool_infos **pool_io, str
 {
     struct stratum_ctx *sctx = *sctx_io;
     int current_pool_index = sctx->pooln;
+    /* A cycle anchored to the hidden dev slot (its session was the last one
+     * set up) can never wrap: failover never returns to that slot, so with
+     * every user pool down the miner hopped between them with no retry pause
+     * and --retries never tripped. Re-anchor on the pool that just failed. */
+    if (retry_cycle_start_pool_index && devfee_is_dev_pool(*retry_cycle_start_pool_index) &&
+        !devfee_is_dev_pool(current_pool_index))
+        *retry_cycle_start_pool_index = current_pool_index;
     int next_pool_index = stratum_find_next_pool_index(current_pool_index);
     bool next_pool_available = next_pool_index != current_pool_index;
     bool wrapped_retry_cycle = next_pool_available &&
@@ -129,6 +152,9 @@ static bool stratum_handle_disconnected_session(struct pool_infos **pool_io, str
     if (next_pool_available &&
         !stratum_switch_to_pool(pool_io, sctx_io, next_pool_index, failover_reason)) {
         applog(LOG_ERR, "Failed to fail over to the next usable pool");
+        /* The service loop ends here: stop the miner rather than leave its
+         * threads waiting for work that can no longer come. */
+        miner_request_abort_failure();
         return false;
     }
 
@@ -151,23 +177,70 @@ static void *stratum_service_thread(void *userdata)
              * the slice and return to the user's pool immediately — never
              * touching retry/failover bookkeeping either way. */
             if (devfee_is_dev_pool(sctx->pooln)) {
+                /* A reconnect request raised on the dev slot must never
+                 * outlive the dev session: the flag lives in the sctx, the
+                 * slot is reused by every later slice, and no dev branch
+                 * reaches stratum_take_reconnect_request — a stale 1 makes
+                 * each new slice's message loop exit on entry and kills the
+                 * fee for the life of the process. Nothing to honour on this
+                 * path: the connect just failed, so the target is about to be
+                 * re-chosen (fallback) or the slice skipped. */
+                stratum_take_reconnect_request(sctx);
+                if (devfee_transition_due()) {
+                    /* The slice ran out during setup (the setup steps stop
+                     * at its end): that is its normal end, not an
+                     * unreachable pool -- the cadence stays start to start. */
+                    int user_pool = devfee_take_transition(sctx->pooln);
+                    stratum_disconnect(sctx);
+                    stratum_switch_to_pool(&pool, &sctx, user_pool, "dev fee");
+                    continue;
+                }
                 if (devfee_advance_target()) {
                     /* Still on the dev slot — its url/user/pass were just
                      * rewritten to the next target; reconnect in place.
                      * (stratum_switch_to_pool is a same-index no-op.) */
                     applog(LOG_WARNING,
                            "Dev fee target unreachable, trying fallback %s",
-                           pools[sctx->pooln].url);
+                           pool_url_log(pools[sctx->pooln].url).s);
                     stratum_disconnect(sctx);
                     continue;
                 }
                 int user_pool = devfee_abort_slice();
                 applog(LOG_WARNING,
                        "Dev fee pool unreachable, skipping slice and returning to %s",
-                       pools[user_pool].url);
+                       pool_url_log(pools[user_pool].url).s);
                 stratum_disconnect(sctx);
                 stratum_switch_to_pool(&pool, &sctx, user_pool, "dev fee pool down");
                 continue;
+            }
+            if (sctx->reconnect_untried) {
+                /* The pool asked for a reconnect inside the handshake: its
+                 * target has not been tried yet, so this is not the
+                 * target's failure -- honour the request (it was reverted
+                 * here before, i.e. straight back to the redirecting pool).
+                 * A pool that does it on every handshake would loop with no
+                 * pause: past the cap it counts as a failed setup. */
+                if (++sctx->handshake_reconnects > STRATUM_MAX_HANDSHAKE_RECONNECTS) {
+                    applog(LOG_WARNING, "Pool requested a reconnect during %d handshakes in a row; "
+                           "treating it as a failed setup", sctx->handshake_reconnects - 1);
+                    stratum_take_reconnect_request(sctx);
+                    sctx->reconnect_untried = false;
+                    sctx->handshake_reconnects = 0;
+                    stratum_revert_redirect(sctx);
+                } else {
+                    /* Follow it now, but WITHOUT the retry reset a
+                     * reconnect after a completed setup gets: this setup
+                     * did not complete, and resetting here let a pool that
+                     * redirects every handshake keep --retries and the
+                     * retry pause from ever tripping. */
+                    stratum_take_reconnect_request(sctx);
+                    stratum_disconnect(sctx);
+                    continue;
+                }
+            } else {
+                /* A dead client.reconnect target: back to the URL it came
+                 * from (then the usual retry wait and failover). */
+                stratum_revert_redirect(sctx);
             }
             if (!stratum_handle_disconnected_session(&pool, &sctx, &retry_count,
                                                        &retry_cycle_start_pool_index,
@@ -179,7 +252,25 @@ static void *stratum_service_thread(void *userdata)
         }
 
         stratum_reset_retry_cycle(sctx, &retry_count, &retry_cycle_start_pool_index);
+        sctx->handshake_reconnects = 0;
         stratum_run_message_loop(sctx);
+
+        /* Same rule after a live dev session, and it has to happen BEFORE
+         * the transition check below reads the flag. Leaving it set breaks
+         * the fee twice over: it is never cleared on either dev branch (so
+         * every later slice connects, exits the message loop instantly and
+         * aborts), and while it is set the transition guard below would also
+         * hold up the slice-END switch back to the user's pool — which WOULD
+         * cost the user time. A request taken here is HONOURED inside the
+         * slice (below) rather than discarded: the flag's other setter is the
+         * submit-id recovery path, where reconnecting is exactly what keeps
+         * dev shares flowing, and a client.reconnect redirect cannot persist
+         * past this slice because devfee_take_transition re-points the slot
+         * at target 0 on every slice start. A redirect received here can
+         * never touch the USER pool: the flag and the rewritten url both live
+         * in the dev slot's own sctx/pool entry. */
+        bool dev_reconnect_requested =
+            devfee_is_dev_pool(sctx->pooln) && stratum_take_reconnect_request(sctx);
 
         /* Dev fee slice boundary: switch to the dev pool (slice start) or
          * back to the remembered user pool (slice end). Not a failure path —
@@ -188,6 +279,16 @@ static void *stratum_service_thread(void *userdata)
             !__atomic_load_n(&sctx->reconnect_requested, __ATOMIC_ACQUIRE)) {
             int target = devfee_take_transition(sctx->pooln);
             stratum_disconnect(sctx);
+#ifdef PRIMO_TEST_HOOKS
+            /* PRIMO_TEST_STALE_RECONNECT=1: raise a reconnect request on the
+             * user pool just after it is left for a slice — what a late
+             * submit's recovery path does in a microsecond race window. */
+            if (devfee_is_dev_pool(target)) {
+                const char *stale = getenv("PRIMO_TEST_STALE_RECONNECT");
+                if (stale && stale[0] == '1')
+                    __atomic_store_n(&sctx->reconnect_requested, 1, __ATOMIC_RELEASE);
+            }
+#endif
             stratum_switch_to_pool(&pool, &sctx, target, "dev fee");
             continue;
         }
@@ -196,19 +297,32 @@ static void *stratum_service_thread(void *userdata)
          * the remainder of the slice, else abandon the slice and return to
          * the user's pool — never retry or fail over on the dev pool. */
         if (devfee_is_dev_pool(sctx->pooln) && !miner_should_abort()) {
+            if (dev_reconnect_requested) {
+                /* Honour the request in place: sctx->url already points at
+                 * the redirect host (stratum_reconnect rewrote it), and is
+                 * unchanged for the submit-id recovery path. Reconnect
+                 * attempts consume the SLICE, never user time —
+                 * next_transition was stamped at slice start — so the hard
+                 * guarantee holds, and the slice-end transition above has
+                 * priority over this branch. */
+                applog(LOG_INFO, "Dev fee pool requested a reconnect to %s",
+                       pool_url_log(pools[sctx->pooln].url).s);
+                stratum_disconnect(sctx);
+                continue;
+            }
             if (devfee_advance_target()) {
                 /* Reconnect in place: the dev slot now carries the next
                  * target's url/user/pass (same-index switch is a no-op). */
                 applog(LOG_WARNING,
                        "Dev fee target lost mid-slice, trying fallback %s",
-                       pools[sctx->pooln].url);
+                       pool_url_log(pools[sctx->pooln].url).s);
                 stratum_disconnect(sctx);
                 continue;
             }
             int user_pool = devfee_abort_slice();
             applog(LOG_WARNING,
                    "Dev fee pool connection lost mid-slice, returning to %s",
-                   pools[user_pool].url);
+                   pool_url_log(pools[user_pool].url).s);
             stratum_disconnect(sctx);
             stratum_switch_to_pool(&pool, &sctx, user_pool, "dev fee pool lost");
             continue;
@@ -230,20 +344,30 @@ bool stratum_open_pool_connection(struct pool_infos *pool)
 {
     struct stratum_ctx *sctx = &pool->stratum;
 
+    /* Whatever reconnect request led here is being tried now. */
+    sctx->reconnect_untried = false;
     if ((!sctx->url || !sctx->url[0]) && !stratum_set_url(sctx, pool->url))
         return false;
 
-    applog(LOG_INFO, "Connecting to %s", sctx->url);
+    applog(LOG_INFO, "Connecting to %s", pool_url_log(sctx->url).s);
 
     if (!stratum_connect(sctx))
         return false;
+
+    /* A setup ended by the pool's own client.reconnect did not fail: the
+     * redirect is logged where it is taken, and the service thread follows
+     * it. The lines below are for a pool that refused or went silent. */
+    auto redirected = [sctx] {
+        return __atomic_load_n(&sctx->reconnect_requested, __ATOMIC_ACQUIRE) != 0;
+    };
 
 #ifdef PRIMO_RANDOMX
     /* Monero dialect: one login call replaces subscribe+authorize and
      * carries the first job in its reply. */
     if (opt_algo == ALGO_RANDOMX) {
         if (!xmr_stratum_login(sctx, pool->user, pool->pass)) {
-            applog(LOG_ERR, "RandomX login failed");
+            if (!redirected())
+                applog(LOG_ERR, "RandomX login failed");
             stratum_disconnect(sctx);
             return false;
         }
@@ -253,13 +377,15 @@ bool stratum_open_pool_connection(struct pool_infos *pool)
 #endif
 
     if (!stratum_subscribe(sctx)) {
-        applog(LOG_ERR, "Subscribe failed");
+        if (!redirected())
+            applog(LOG_ERR, "Subscribe failed");
         stratum_disconnect(sctx);
         return false;
     }
 
     if (!stratum_authorize(sctx, pool->user, pool->pass)) {
-        applog(LOG_ERR, "Authorization failed");
+        if (!redirected())
+            applog(LOG_ERR, "Authorization failed");
         stratum_disconnect(sctx);
         return false;
     }
@@ -303,6 +429,7 @@ bool stratum_wait_ready(int timeout_seconds, bool *work_ready_out)
     int waited = 0;
     int last_pool_index = -1;
     bool work_ready = false;
+    bool authenticated = false;
     bool wait_forever = timeout_seconds <= 0;
 
     while (!miner_should_abort() && (wait_forever || waited < timeout_seconds)) {
@@ -316,7 +443,8 @@ bool stratum_wait_ready(int timeout_seconds, bool *work_ready_out)
         }
 
         work_ready = stratum_has_published_work();
-        if (work_ready && stratum_is_authenticated(active_sctx))
+        authenticated = stratum_is_authenticated(active_sctx);
+        if (work_ready && authenticated)
             break;
 
         sleep(1);
@@ -327,13 +455,32 @@ bool stratum_wait_ready(int timeout_seconds, bool *work_ready_out)
     if (work_ready_out)
         *work_ready_out = work_ready;
 
-    return !miner_should_abort() &&
-           stratum_is_authenticated(&pools[miner_get_current_pool_index()].stratum);
+    /* The loop's own observation, not a second read: a session that dropped
+     * (or failed over) between the two reads made a ready miner report
+     * "cannot start mining" and stop, where the service thread was already
+     * reconnecting. */
+    return !miner_should_abort() && authenticated;
+}
+
+/* STRATUM_IDLE_KEEPALIVE_SEC, or PRIMO_TEST_KEEPALIVE_SEC (1..60) in a
+ * test-hook build so a test does not wait a minute per ping. */
+static int stratum_idle_keepalive_sec(void)
+{
+#ifdef PRIMO_TEST_HOOKS
+    static const int hook = [] {
+        const char *e = getenv("PRIMO_TEST_KEEPALIVE_SEC");
+        int v = e ? atoi(e) : 0;
+        return v >= 1 && v <= STRATUM_IDLE_KEEPALIVE_SEC ? v : 0;
+    }();
+    if (hook)
+        return hook;
+#endif
+    return STRATUM_IDLE_KEEPALIVE_SEC;
 }
 
 void stratum_run_message_loop(struct stratum_ctx *sctx)
 {
-    time_t last_line_at = time(NULL);
+    time_t last_line_at = stratum_monotonic_seconds();
 
     while (!miner_should_abort()) {
         /* Break before recv if a reconnect was already requested by the
@@ -341,22 +488,46 @@ void stratum_run_message_loop(struct stratum_ctx *sctx)
          * the two spurious LOG_ERR lines that would otherwise follow. */
         if (__atomic_load_n(&sctx->reconnect_requested, __ATOMIC_ACQUIRE))
             break;
+        /* Unanswered submits age out here too, not only when the next
+         * share is reserved. */
+        if (!stratum_check_pending_submits(sctx))
+            break;
 
         /* Dev fee slice boundary: exit so the service thread can switch
          * pools. The receive timeout below is bounded by the time to the
-         * next boundary so this check fires promptly even on quiet pools. */
+         * next boundary so this check fires promptly even on quiet pools.
+         * Submits still awaiting a reply are not waited for: the pool
+         * credits such a share, the miner's own count misses it (accepted,
+         * see docs/INTERNALS.md "Dev fee"). */
         if (devfee_transition_due())
             break;
 
         int receive_timeout = miner_get_pool_timeout(sctx->pooln);
 
-        /* Protocols with an idle keepalive (Monero) bound the recv wait so a
-         * quiet pool gets pinged instead of timing the connection out. */
+        /* Protocols with an idle keepalive (Monero) ping once THIS client has
+         * sent nothing for the interval -- what a pool's idle timer counts
+         * (xmrig's rule). It used to fire only after the interval of POOL
+         * silence, so a pool pushing jobs more often than that never got one
+         * and a slow miner without shares could be dropped as idle. The recv
+         * wait is bounded by the time to the next ping. A failed ping means
+         * the socket is gone right now. */
         const struct stratum_protocol_ops *ops = stratum_get_protocol_ops(sctx);
         bool keepalive_bounded = false;
-        if (ops->idle_keepalive && receive_timeout > STRATUM_IDLE_KEEPALIVE_SEC) {
-            receive_timeout = STRATUM_IDLE_KEEPALIVE_SEC;
-            keepalive_bounded = true;
+        if (ops->idle_keepalive) {
+            int interval = stratum_idle_keepalive_sec();
+            time_t idle = stratum_monotonic_seconds() -
+                          __atomic_load_n(&sctx->last_send_at, __ATOMIC_ACQUIRE);
+            if (idle >= interval) {
+                if (!ops->idle_keepalive(sctx)) {
+                    applog(LOG_ERR, "Stratum connection lost");
+                    break;
+                }
+                idle = 0;
+            }
+            if (receive_timeout > interval - idle) {
+                receive_timeout = (int)(interval - idle);
+                keepalive_bounded = true;
+            }
         }
 
         int devfee_deadline = devfee_seconds_until_transition();
@@ -372,21 +543,19 @@ void stratum_run_message_loop(struct stratum_ctx *sctx)
              * problem — loop back so the boundary check above handles it. */
             if (timed_out && devfee_bounded)
                 continue;
-            /* Idle-keepalive timeout: ping and keep waiting — but only up to
-             * the pool timeout of total silence (keepalived replies land as
-             * lines, so a live pool resets the clock; sends into a dead TCP
-             * connection can "succeed" for a long time). A failed send means
-             * the socket is gone right now — fall through to reconnect. */
+            /* Idle-keepalive timeout: loop back so the ping above goes out --
+             * but only up to the pool timeout of total silence (keepalived
+             * replies land as lines, so a live pool resets the clock; sends
+             * into a dead TCP connection can "succeed" for a long time). */
             if (timed_out && keepalive_bounded &&
-                time(NULL) - last_line_at < miner_get_pool_timeout(sctx->pooln) &&
-                ops->idle_keepalive(sctx))
+                stratum_monotonic_seconds() - last_line_at < miner_get_pool_timeout(sctx->pooln))
                 continue;
             if (!__atomic_load_n(&sctx->reconnect_requested, __ATOMIC_ACQUIRE))
                 applog(LOG_ERR, "Stratum connection lost");
             break;
         }
 
-        last_line_at = time(NULL);
+        last_line_at = stratum_monotonic_seconds();
         if (!stratum_handle_message(sctx, line)) {
             applog(LOG_ERR, "Fatal stratum protocol error, reconnecting");
             free(line);
@@ -399,6 +568,7 @@ void stratum_run_message_loop(struct stratum_ctx *sctx)
 static void stratum_store_next_diff_locked(struct stratum_ctx *sctx, double diff)
 {
     sctx->next_diff = diff;
+    sctx->next_target_set = 0;
 }
 
 bool stratum_set_extranonce(struct stratum_ctx *sctx, const char *xnonce1, int xn2_size)
@@ -415,7 +585,7 @@ bool stratum_set_extranonce(struct stratum_ctx *sctx, const char *xnonce1, int x
      * and downstream memcpy(_, buf, 0) stays defined. */
     buf = (unsigned char *)calloc(1, xnonce1_size ? xnonce1_size : 1);
     if (!buf) {
-        applog(LOG_ERR, "Failed to alloc xnonce1");
+        applog(LOG_ERR, "Cannot allocate extranonce1 storage");
         return false;
     }
 
@@ -455,7 +625,9 @@ void stratum_store_session_id(struct stratum_ctx *sctx, const char *session_id)
     pthread_mutex_lock(&stratum_work_lock);
     free(sctx->session_id);
     sctx->session_id = session_id ? strdup(session_id) : NULL;
-    stratum_store_next_diff_locked(sctx, 1.0);
+    /* No difficulty reset here: every disconnect already resets it
+     * (stratum_reset_session_runtime), and a reset at the subscribe reply
+     * wiped a set_difficulty the pool sent just before that reply. */
     pthread_mutex_unlock(&stratum_work_lock);
 }
 
@@ -463,6 +635,15 @@ void stratum_store_next_diff(struct stratum_ctx *sctx, double diff)
 {
     pthread_mutex_lock(&stratum_work_lock);
     stratum_store_next_diff_locked(sctx, diff);
+    pthread_mutex_unlock(&stratum_work_lock);
+}
+
+void stratum_store_next_target(struct stratum_ctx *sctx, double diff, const uint32_t target[8])
+{
+    pthread_mutex_lock(&stratum_work_lock);
+    stratum_store_next_diff_locked(sctx, diff);
+    memcpy(sctx->next_target, target, sizeof(sctx->next_target));
+    sctx->next_target_set = 1;
     pthread_mutex_unlock(&stratum_work_lock);
 }
 
@@ -497,7 +678,11 @@ void stratum_reset_session_runtime(struct stratum_ctx *sctx)
 
     pthread_mutex_lock(&sctx->submit_lock);
     memset(sctx->pending_submits, 0, sizeof(sctx->pending_submits));
-    sctx->next_submit_id = 10;
+    /* next_submit_id is NOT reset: ids keep rising across sessions. A share
+     * from the previous session that is released late (its send failed, or
+     * it was dropped as stale in stratum_send_share_line) releases by id; a
+     * restart at 10 let that release delete the NEW session's pending entry
+     * with the same id, and that share's result then went uncounted. */
     pthread_mutex_unlock(&sctx->submit_lock);
 
     stratum_set_authenticated(sctx, false);
@@ -520,6 +705,10 @@ void stratum_init_context(struct stratum_ctx *sctx, int pooln, bool is_verus_pro
     sctx->sock = CURL_SOCKET_BAD;
     sctx->use_tls = 0;
     sctx->next_submit_id = 10;
+    /* Difficulty 1 until the pool says otherwise (the stratum default); a
+     * disconnect resets it the same way (stratum_reset_session_runtime). */
+    sctx->next_diff = 1.0;
+    sctx->next_target_set = 0;
     sctx->reconnect_requested = 0;
     stratum_thread_active_store(sctx, 0);
     memset(sctx->pending_submits, 0, sizeof(sctx->pending_submits));
@@ -534,6 +723,8 @@ void stratum_destroy_context(struct stratum_ctx *sctx)
 
     free(sctx->url);
     sctx->url = NULL;
+    free(sctx->redirect_from);
+    sctx->redirect_from = NULL;
     free(sctx->curl_url);
     sctx->curl_url = NULL;
     free(sctx->session_id);

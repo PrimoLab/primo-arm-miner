@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,21 +13,22 @@
 
 bool stratum_update_time_offset(struct stratum_ctx *sctx, const char *stime, bool swap32)
 {
-    uint32_t raw_time = 0;
-    int delta;
-
-    if (!stime || strlen(stime) != 8)
+    uint8_t bytes[4];
+    if (!stime || strlen(stime) != 8 || !hex2bin(bytes, stime, 4))
         return false;
-    if (!hex2bin(&raw_time, stime, 4))
-        return false;
-
-    delta = (int)(swap32 ? stratum_bswap32(raw_time) : raw_time) - (int)time(0);
-    if (delta > sctx->srvtime_diff) {
-        sctx->srvtime_diff = delta;
-        if (opt_protocol && delta > 20)
-            applog(LOG_INFO, "stratum time is at least %ds in the future", delta);
+    uint32_t timestamp = 0;
+    for (int i = 0; i < 4; ++i)
+        timestamp |= (uint32_t)bytes[i] << (8 * (swap32 ? 3 - i : i));
+    int64_t offset = (int64_t)timestamp - (int64_t)time(NULL);
+    if (offset > INT32_MAX)
+        offset = INT32_MAX;
+    if (offset < INT32_MIN)
+        offset = INT32_MIN;
+    if (offset > sctx->srvtime_diff) {
+        sctx->srvtime_diff = (int32_t)offset;
+        if (opt_protocol && offset > 20)
+            applog(LOG_INFO, "Pool clock leads local time by %d seconds", sctx->srvtime_diff);
     }
-
     return true;
 }
 
@@ -45,47 +52,45 @@ void stratum_job_clear_merkle(struct stratum_job *job)
 void stratum_capture_next_diff_locked(struct stratum_ctx *sctx)
 {
     sctx->job.diff = sctx->next_diff;
+    memcpy(sctx->job.target, sctx->next_target, sizeof(sctx->job.target));
+    sctx->job.target_set = sctx->next_target_set;
 }
 
 bool stratum_decode_merkle_array(json_t *merkle_arr, unsigned char ***merkle_out, int *merkle_count_out)
 {
-    unsigned char **merkle = NULL;
-    int merkle_count;
-
-    if (!merkle_arr || !json_is_array(merkle_arr))
+    if (!json_is_array(merkle_arr)) {
+        applog(LOG_ERR, "Merkle branches must form an array");
         return false;
-
-    merkle_count = (int)json_array_size(merkle_arr);
-    if (merkle_count > 0) {
-        merkle = (unsigned char **)calloc((size_t)merkle_count, sizeof(*merkle));
-        if (!merkle) {
-            applog(LOG_ERR, "Failed to allocate Merkle array");
+    }
+    int count = (int)json_array_size(merkle_arr);
+    unsigned char **branches = NULL;
+    if (count) {
+        branches = (unsigned char **)calloc((size_t)count, sizeof(*branches));
+        if (!branches) {
+            applog(LOG_ERR, "Cannot allocate the merkle branch array");
             return false;
         }
     }
-
-    for (int i = 0; i < merkle_count; i++) {
-        const char *branch = json_string_value(json_array_get(merkle_arr, i));
-        if (!branch || strlen(branch) != 64) {
-            applog(LOG_ERR, "Stratum notify: invalid Merkle branch");
-            stratum_free_merkle(merkle, merkle_count);
+    for (int i = 0; i < count; ++i) {
+        const char *text = json_string_value(json_array_get(merkle_arr, (size_t)i));
+        if (!text || strlen(text) != 64) {
+            applog(LOG_ERR, "Merkle branch must be a string of 64 hexadecimal characters");
+            stratum_free_merkle(branches, count);
             return false;
         }
-
-        merkle[i] = (unsigned char *)malloc(32);
-        if (!merkle[i]) {
-            applog(LOG_ERR, "Failed to allocate Merkle branch");
-            stratum_free_merkle(merkle, merkle_count);
+        branches[i] = (unsigned char *)malloc(32);
+        if (!branches[i]) {
+            applog(LOG_ERR, "Cannot allocate merkle branch bytes");
+            stratum_free_merkle(branches, count);
             return false;
         }
-        if (!hex2bin(merkle[i], branch, 32)) {
-            stratum_free_merkle(merkle, merkle_count);
+        if (!hex2bin(branches[i], text, 32)) {
+            stratum_free_merkle(branches, count);
             return false;
         }
     }
-
-    *merkle_out = merkle;
-    *merkle_count_out = merkle_count;
+    *merkle_out = branches;
+    *merkle_count_out = count;
     return true;
 }
 

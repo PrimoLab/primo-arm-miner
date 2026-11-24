@@ -1,12 +1,18 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Dev fee scheduling for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * See include/dev_fee.h for the model. All state lives here and is only
  * mutated from the single stratum service thread; reads from the message
  * loop happen on the same thread, so no locking is needed.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -73,17 +79,29 @@ static const struct dev_fee_target k_dev_fee_targets[ALGO_COUNT][DEVFEE_MAX_TARG
 };
 
 /* The slice is always 60s; the per-algo percent sets the cycle length
- * (1% = one slice per 100 min, 2% = one per 50). PRIMO_DEVFEE_TEST=1
- * shrinks the cycle for functional testing (slice timing only — it cannot
- * change the fee percentage, targets, or duty ratio). */
+ * (1% = one slice per 100 min, 2% = one per 50). In test-hook builds only,
+ * PRIMO_DEVFEE_TEST=1 runs a 20 s slice per 120 s cycle (16.7%: a different
+ * duty ratio, for functional tests of the pool switch); release builds
+ * ignore it, so no environment variable changes a release's fee. */
 static const int k_slice_seconds_default = 60;
+
+/* Every slice deadline lives on CLOCK_MONOTONIC, never the wall clock: a
+ * backward NTP/RTC step during a slice would otherwise stretch it (and the
+ * setup clamp below with it). */
+static time_t devfee_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
 
 struct devfee_state {
     bool enabled;
     bool in_slice;
     int dev_pool_index;
     int user_pool_index;     /* return target while a slice runs */
-    time_t next_transition;  /* slice start when !in_slice, slice end when in_slice */
+    time_t next_transition;  /* CLOCK_MONOTONIC s: slice start when !in_slice, slice end when in_slice */
     int slice_seconds;
     int cycle_seconds;
     double percent;          /* active algo's duty cycle, for logging */
@@ -92,6 +110,31 @@ struct devfee_state {
 };
 
 static struct devfee_state g_devfee = { false, false, -1, -1, 0, 0, 0, 0.0, 0, 0 };
+
+#ifdef PRIMO_TEST_HOOKS
+/* Test-hook builds ONLY (`make test` links a separate binary with
+ * -DPRIMO_TEST_HOOKS; release builds never compile this): the dev slot can be
+ * pointed at a local mock pool and the slice timing pinned, so the harness can
+ * drive a real slice offline. Release binaries keep the rule that no
+ * environment variable can change a dev-fee target.
+ *   PRIMO_TEST_DEVFEE_URL=<url>            the only dev target (no fallback)
+ *   PRIMO_TEST_DEVFEE_URL2=<url>           with it: a second target, the
+ *                                          fallback after the first fails
+ *   PRIMO_TEST_DEVFEE_SLICE=<first>,<len>  first slice <first> s after start,
+ *                                          <len> s long, one per hour after */
+static const char *devfee_test_url_n(int t)
+{
+    const char *url = getenv(t == 0 ? "PRIMO_TEST_DEVFEE_URL" : "PRIMO_TEST_DEVFEE_URL2");
+    return url && url[0] ? url : NULL;
+}
+
+static const char *devfee_test_url(void)
+{
+    return devfee_test_url_n(0);
+}
+
+static int g_devfee_test_first = -1;
+#endif
 
 /* True when the list entry is usable. user == "" is the client-tag sentinel
  * (valid); only a missing/empty URL disables an entry. */
@@ -145,15 +188,21 @@ static void devfee_set_pool_target(int t)
     struct pool_infos *pool = &pools[g_devfee.dev_pool_index];
     char tag[64];
 
+    devfee_client_tag(tag, sizeof(tag));
+    /* Under stratum_work_lock: the API copies these strings under it. */
+    pthread_mutex_lock(&stratum_work_lock);
     snprintf(pool->url, sizeof(pool->url), "%s", target->url);
-    if (target->user[0]) {
+#ifdef PRIMO_TEST_HOOKS
+    if (devfee_test_url() && devfee_test_url_n(t))
+        snprintf(pool->url, sizeof(pool->url), "%s", devfee_test_url_n(t));
+#endif
+    if (target->user[0])
         snprintf(pool->user, sizeof(pool->user), "%s", target->user);
-    } else {
-        devfee_client_tag(tag, sizeof(tag));
+    else
         snprintf(pool->user, sizeof(pool->user), "%s", tag);
-    }
     snprintf(pool->pass, sizeof(pool->pass), "%s",
              target->pass && target->pass[0] ? target->pass : "x");
+    pthread_mutex_unlock(&stratum_work_lock);
     /* stratum_open_pool_connection caches sctx->url and only reads pool->url
      * when it is empty, so a retarget of pool->url alone would reconnect to
      * the stale target. Force sctx->url to track pool->url here (safe: same
@@ -198,15 +247,37 @@ int devfee_install_pool(void)
         (int)((double)k_slice_seconds_default * 100.0 / target->percent);
 
     const char *test_env = getenv("PRIMO_DEVFEE_TEST");
+#ifdef PRIMO_TEST_HOOKS
     if (test_env && test_env[0] == '1') {
-        /* Functional-test cadence for validating the pool-switch machinery.
-         * Deliberately NOT 1% — a slice must be long enough to authorize
-         * and receive work. Timing only; targets cannot be overridden. */
+        /* Functional-test cadence for validating the pool-switch machinery:
+         * 20 s per 120 s, deliberately NOT the release percentage (a slice
+         * must be long enough to authorize and receive work). */
         g_devfee.slice_seconds = 20;
         g_devfee.cycle_seconds = 120;
         applog(LOG_WARNING, "Dev fee TEST cadence active: %ds slice per %ds cycle",
                g_devfee.slice_seconds, g_devfee.cycle_seconds);
     }
+    if (devfee_test_url()) {
+        g_devfee.num_targets = devfee_test_url_n(1) && g_devfee.num_targets >= 2 ? 2 : 1;
+        applog(LOG_WARNING, "TEST HOOK: dev fee target is %s%s%s", devfee_test_url(),
+               g_devfee.num_targets == 2 ? ", fallback " : "",
+               g_devfee.num_targets == 2 ? devfee_test_url_n(1) : "");
+    }
+    const char *slice_env = getenv("PRIMO_TEST_DEVFEE_SLICE");
+    int first = 0, len = 0;
+    if (slice_env && sscanf(slice_env, "%d,%d", &first, &len) == 2 && first > 0 && len > 0 &&
+        len < 3600) {   /* below the hook's 3600 s cycle */
+        g_devfee_test_first = first;
+        g_devfee.slice_seconds = len;
+        g_devfee.cycle_seconds = 3600;
+        applog(LOG_WARNING, "TEST HOOK: first dev slice at %ds, %ds long", first, len);
+    }
+#else
+    /* A release build never changes its cadence (it used to honour this one,
+     * at 16.7%); say so, so a stray variable is visible. */
+    if (test_env && test_env[0])
+        applog(LOG_WARNING, "PRIMO_DEVFEE_TEST is ignored by release builds");
+#endif
 
     g_devfee.enabled = true;
     applog(LOG_INFO, "Dev fee: %.1f%% (%ds per %d min) for %s",
@@ -240,8 +311,12 @@ void devfee_runtime_begin(void)
     int span = g_devfee.cycle_seconds - g_devfee.slice_seconds;
     if (span > 0)
         first_delay += (int)(rand_r(&seed) % (unsigned)(span + 1));
+#ifdef PRIMO_TEST_HOOKS
+    if (g_devfee_test_first > 0)
+        first_delay = g_devfee_test_first;
+#endif
 
-    g_devfee.next_transition = time(NULL) + first_delay;
+    g_devfee.next_transition = devfee_now() + first_delay;
 }
 
 bool devfee_is_dev_pool(int pool_index)
@@ -254,7 +329,7 @@ int devfee_seconds_until_transition(void)
     if (!g_devfee.enabled)
         return -1;
 
-    time_t now = time(NULL);
+    time_t now = devfee_now();
     if (now >= g_devfee.next_transition)
         return 0;
 
@@ -268,25 +343,35 @@ bool devfee_transition_due(void)
 
 int devfee_take_transition(int current_pool_index)
 {
-    time_t now = time(NULL);
+    time_t now = devfee_now();
 
     if (!g_devfee.in_slice) {
         g_devfee.in_slice = true;
-        g_devfee.user_pool_index = current_pool_index;
+        /* Atomic: the API thread reads it (devfee_api_pool_index). */
+        __atomic_store_n(&g_devfee.user_pool_index, current_pool_index, __ATOMIC_RELEASE);
         g_devfee.next_transition = now + g_devfee.slice_seconds;
         /* Every slice starts at the head of the target list (the proxy);
-         * a previous slice's in-slice failover never sticks. */
-        if (g_devfee.cur_target != 0)
-            devfee_set_pool_target(0);
+         * a previous slice's in-slice failover never sticks. Unconditional,
+         * NOT "only when cur_target != 0": a client.reconnect taken on
+         * target 0 rewrites the slot's url (and sctx->url) in place while
+         * cur_target stays 0, so a conditional reset would leave every later
+         * slice dialing the redirect host with the proxy's tag login.
+         * devfee_set_pool_target pushes the url into the dev sctx as well —
+         * stratum_open_pool_connection caches sctx->url and only re-reads
+         * pool->url when it is empty. */
+        devfee_set_pool_target(0);
         applog(LOG_NOTICE, "Dev fee: mining %ds slice (%.1f%% of runtime)",
                g_devfee.slice_seconds, g_devfee.percent);
         return g_devfee.dev_pool_index;
     }
 
     g_devfee.in_slice = false;
-    g_devfee.next_transition = now + g_devfee.cycle_seconds;
+    /* The cycle runs start to start: the next slice begins cycle_seconds
+     * after this one BEGAN. Counting it from the slice's end made the fee
+     * 60/(cycle+60), e.g. 0.990% instead of the advertised 1%. */
+    g_devfee.next_transition = now + (g_devfee.cycle_seconds - g_devfee.slice_seconds);
     applog(LOG_NOTICE, "Dev fee: slice complete, returning to %s",
-           pools[g_devfee.user_pool_index].url);
+           pool_url_log(pools[g_devfee.user_pool_index].url).s);
     return g_devfee.user_pool_index;
 }
 
@@ -301,7 +386,7 @@ bool devfee_advance_target(void)
      * connect+authorize eats several seconds before any work lands. The
      * floor scales with the slice so PRIMO_DEVFEE_TEST's 20s cadence keeps
      * the same behavior shape. */
-    time_t now = time(NULL);
+    time_t now = devfee_now();
     if (g_devfee.next_transition - now < g_devfee.slice_seconds / 4)
         return false;
 
@@ -314,6 +399,38 @@ int devfee_abort_slice(void)
     /* Dev pool unreachable: never cost the user mining time. Skip this
      * slice entirely and try again a full cycle from now. */
     g_devfee.in_slice = false;
-    g_devfee.next_transition = time(NULL) + g_devfee.cycle_seconds;
+    g_devfee.next_transition = devfee_now() + g_devfee.cycle_seconds;
     return g_devfee.user_pool_index;
+}
+
+bool devfee_setup_expired(int pool_index)
+{
+    return g_devfee.in_slice && devfee_is_dev_pool(pool_index) &&
+           devfee_now() >= g_devfee.next_transition;
+}
+
+int devfee_api_pool_index(int current_pool_index)
+{
+    if (!devfee_is_dev_pool(current_pool_index))
+        return current_pool_index;
+    int user = __atomic_load_n(&g_devfee.user_pool_index, __ATOMIC_ACQUIRE);
+    return user >= 0 && user < num_pools ? user : current_pool_index;
+}
+
+int devfee_clamp_setup_timeout(int pool_index, int timeout)
+{
+    if (!g_devfee.in_slice || !devfee_is_dev_pool(pool_index))
+        return timeout;
+
+    /* Never below 1: a 0 handed to CURLOPT_CONNECTTIMEOUT means curl's own
+     * default, and to the handshake waits it means "no deadline" — the
+     * exact unbounded wait this clamp exists to remove. A step is not even
+     * started once the slice has ended (devfee_setup_expired: the connect
+     * and every handshake request check it), so the floor only covers the
+     * step that was already running at the slice end. */
+    int remaining = (int)(g_devfee.next_transition - devfee_now());
+    if (remaining < 1)
+        remaining = 1;
+
+    return (timeout > 0 && timeout < remaining) ? timeout : remaining;
 }

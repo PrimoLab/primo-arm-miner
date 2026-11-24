@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 PrimoLab (primolab.dev)
+  Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+  version 3 apply to this file: see the NOTICE file.
+-->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -49,6 +55,21 @@
             android:layout_marginTop="5dp"
             android:layout_marginStart="2dp"
             android:text=""
+            android:textColor="@color/textdim"
+            android:textSize="12sp" />
+
+        <TextView style="@style/FieldLabel"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="CPUS (OPTIONAL)" />
+        <EditText android:id="@+id/cpuListField" style="@style/FieldInput"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:inputType="text" android:digits="0123456789,- "
+            android:hint="blank = all, or e.g. 1-7" />
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:layout_marginStart="2dp"
+            android:text="Which cores mine, e.g. 1-7 leaves core 0 to the system. Set threads to the number of cores listed."
             android:textColor="@color/textdim"
             android:textSize="12sp" />
 
@@ -121,6 +142,55 @@
             android:layout_marginTop="2dp"
             android:layout_marginStart="2dp"
             android:text="Expose the read-only status API (port 4068) to other devices on your wifi. Off = this phone only."
+            android:textColor="@color/textdim"
+            android:textSize="12sp" />
+
+        <!-- ============ POWER ============ -->
+        <LinearLayout
+            android:orientation="horizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
+            android:gravity="center_vertical">
+            <TextView android:id="@+id/sectionPower" style="@style/SectionHeader"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_marginTop="0dp"
+                android:text="POWER" />
+            <ImageView android:id="@+id/infoPower" style="@style/SectionInfo"
+                android:contentDescription="Help: power settings" />
+        </LinearLayout>
+
+        <CheckBox android:id="@+id/chargingOnlyCheck"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Only mine while charging"
+            android:textColor="@color/text"
+            android:textSize="15sp" />
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:layout_marginStart="2dp"
+            android:text="Mining stops when the charger is unplugged, and will not start on battery."
+            android:textColor="@color/textdim"
+            android:textSize="12sp" />
+
+        <CheckBox android:id="@+id/lowBatteryCheck"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Stop when the battery is low"
+            android:textColor="@color/text"
+            android:textSize="15sp" />
+        <TextView style="@style/FieldLabel"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="STOP AT (%)" />
+        <EditText android:id="@+id/lowBatteryField" style="@style/FieldInput"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:inputType="number" android:text="20" />
+        <TextView
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:layout_marginStart="2dp"
+            android:text="Only on battery: while charging, mining continues at any level. 5-95."
             android:textColor="@color/textdim"
             android:textSize="12sp" />
 

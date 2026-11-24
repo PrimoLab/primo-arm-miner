@@ -1,4 +1,10 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Minimal DNS fallback resolver — see include/dns_fallback.h for when and
  * why this exists, and how it mirrors the proxy's dial.go fallback policy
  * (all addresses returned, AAAA as last resort, one bounded time budget).
@@ -43,10 +49,11 @@ static const char *k_dns_servers[] = { "1.1.1.1", "8.8.8.8" };
 
 /* --- deadline helpers ------------------------------------------------------*/
 
-static void dns_deadline_init(struct timespec *deadline)
+static void dns_deadline_init(struct timespec *deadline, int budget_sec)
 {
     clock_gettime(CLOCK_MONOTONIC, deadline);
-    deadline->tv_sec += DNS_TOTAL_BUDGET_SEC;
+    deadline->tv_sec += (budget_sec > 0 && budget_sec < DNS_TOTAL_BUDGET_SEC)
+                            ? budget_sec : DNS_TOTAL_BUDGET_SEC;
 }
 
 /* Seconds left in the budget (0 = expired), also 0 once shutdown begins so
@@ -71,10 +78,20 @@ static int dns_encode_qname(uint8_t *buf, size_t buf_len, const char *host)
     size_t host_len = strlen(host);
     size_t pos = 0, label_start = 0, i;
 
+    if (host_len > 1 && host[host_len - 1] == '.')   /* "pool.example." */
+        host_len--;
     if (host_len == 0 || host_len > 253 || buf_len < host_len + 2)
         return -1;
 
     for (i = 0; i <= host_len; i++) {
+        if (i < host_len && host[i] != '.') {
+            /* Hostname characters only (plus '_', seen in the wild): the
+             * name goes out to public resolvers verbatim. */
+            unsigned char c = (unsigned char)host[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_'))
+                return -1;
+        }
         if (i == host_len || host[i] == '.') {
             size_t label_len = i - label_start;
             if (label_len == 0 || label_len > 63)
@@ -120,8 +137,17 @@ static int dns_skip_name(const uint8_t *msg, size_t msg_len, size_t pos)
         uint8_t len = msg[pos];
         if (len == 0)
             return (int)(pos + 1);
-        if ((len & 0xC0) == 0xC0)                 /* compression pointer */
-            return (pos + 2 <= msg_len) ? (int)(pos + 2) : -1;
+        if ((len & 0xC0) == 0xC0) {               /* compression pointer */
+            size_t target;
+            if (pos + 2 > msg_len)
+                return -1;
+            /* Names are only skipped, never followed, but a pointer must
+             * still point backwards into the message (RFC 1035 4.1.4). */
+            target = (size_t)(len & 0x3F) << 8 | msg[pos + 1];
+            if (target >= pos)
+                return -1;
+            return (int)(pos + 2);
+        }
         if (len > 63)
             return -1;
         pos += 1 + len;
@@ -143,6 +169,7 @@ static int dns_parse_response(const uint8_t *msg, size_t msg_len,
 {
     uint16_t qdcount, ancount;
     int pos, found = 0;
+    const int count_in = *count;
     uint16_t i;
 
     if (msg_len < 12)
@@ -185,13 +212,13 @@ static int dns_parse_response(const uint8_t *msg, size_t msg_len,
 
         pos = dns_skip_name(msg, msg_len, (size_t)pos);
         if (pos < 0 || (size_t)pos + 10 > msg_len)
-            return -1;
+            goto malformed;
         rtype  = (uint16_t)msg[pos] << 8 | msg[pos + 1];
         rclass = (uint16_t)msg[pos + 2] << 8 | msg[pos + 3];
         rdlen  = (uint16_t)msg[pos + 8] << 8 | msg[pos + 9];
         pos += 10;
         if ((size_t)pos + rdlen > msg_len)
-            return -1;
+            goto malformed;
         if (rclass == 1 && qtype == DNS_QTYPE_A &&
             rtype == DNS_QTYPE_A && rdlen == 4) {
             struct in_addr a4;
@@ -212,6 +239,12 @@ static int dns_parse_response(const uint8_t *msg, size_t msg_len,
         pos += rdlen;                              /* CNAME etc. — keep walking */
     }
     return found ? 1 : 0;
+
+malformed:
+    /* A rejected response contributes nothing, not the records parsed
+     * before the bad one. */
+    *count = count_in;
+    return -1;
 }
 
 /* --- transports -----------------------------------------------------------*/
@@ -270,14 +303,36 @@ static int dns_exchange_udp(const char *server, const uint8_t *query,
     return n > 0 ? (int)n : -1;
 }
 
+/* Read exactly len bytes from a TCP DNS socket. Every recv gets the per-op
+ * timeout clamped to what is left of the walk budget, so a trickling server
+ * cannot outlive the budget. Returns 0 or -1. */
+static int dns_recv_exact(int fd, uint8_t *buf, size_t len,
+                          const struct timespec *deadline)
+{
+    size_t got = 0;
+
+    while (got < len) {
+        int op_timeout = dns_op_timeout(deadline);
+        ssize_t n;
+
+        if (op_timeout <= 0)
+            return -1;
+        dns_set_socket_timeouts(fd, op_timeout);
+        n = recv(fd, buf + got, len - got, 0);
+        if (n <= 0)
+            return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
 static int dns_exchange_tcp(const char *server, const uint8_t *query,
                             size_t query_len, uint8_t *resp, size_t resp_cap,
                             const struct timespec *deadline)
 {
     struct sockaddr_in sa;
     uint8_t len_prefix[2];
-    size_t got = 0, want;
-    ssize_t n;
+    size_t want;
     int fd, op_timeout;
 
     op_timeout = dns_op_timeout(deadline);
@@ -304,22 +359,13 @@ static int dns_exchange_tcp(const char *server, const uint8_t *query,
         send(fd, query, query_len, 0) != (ssize_t)query_len)
         goto fail;
 
-    while (got < 2) {
-        n = recv(fd, len_prefix + got, 2 - got, 0);
-        if (n <= 0)
-            goto fail;
-        got += (size_t)n;
-    }
+    if (dns_recv_exact(fd, len_prefix, 2, deadline) < 0)
+        goto fail;
     want = (size_t)len_prefix[0] << 8 | len_prefix[1];
     if (want == 0 || want > resp_cap)
         goto fail;
-    got = 0;
-    while (got < want) {
-        n = recv(fd, resp + got, want - got, 0);
-        if (n <= 0)
-            goto fail;
-        got += (size_t)n;
-    }
+    if (dns_recv_exact(fd, resp, want, deadline) < 0)
+        goto fail;
     close(fd);
     return (int)want;
 
@@ -439,7 +485,8 @@ static void dns_query_servers(const char *servers[], int num_servers,
 /* --- public entry point ---------------------------------------------------*/
 
 int dns_fallback_resolve(const char *host,
-                         char ips[][DNS_FALLBACK_ADDRSTRLEN], int max_ips)
+                         char ips[][DNS_FALLBACK_ADDRSTRLEN], int max_ips,
+                         int budget_sec)
 {
     const char *servers[DNS_MAX_SERVERS];
     char server_storage[DNS_MAX_SERVERS][INET_ADDRSTRLEN];
@@ -465,7 +512,7 @@ int dns_fallback_resolve(const char *host,
     }
 
     num_servers = dns_get_servers(servers, server_storage);
-    dns_deadline_init(&deadline);
+    dns_deadline_init(&deadline, budget_sec);
 
     dns_query_servers(servers, num_servers, host, DNS_QTYPE_A,
                       &deadline, ips, max_ips, &count);

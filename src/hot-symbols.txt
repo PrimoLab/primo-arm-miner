@@ -1,0 +1,60 @@
+# Link order of the hot hashing code (lld --symbol-ordering-file; whole-line
+# comments only). These functions are placed first in .text, in this order,
+# right after primo_hot_anchor, a 4 KiB-aligned empty function. Their
+# addresses, and so their page offsets, then no longer depend on the size of
+# anything else in the binary.
+#
+# Why: hashing speed on some cores depends on where the hot loops sit.
+# Hardening the control plane (stack protection) grew other code by ~2.5 KB,
+# shifted every hot Verus function by +192 bytes and cost Mongoose M3 1.0% on
+# Verus with byte-identical hashing code; with this anchor the same change
+# measured -0.03% there.
+#
+# The CLHash entries carry their journal layout in the name (_js/_jp, _pr;
+# the PRIMO_CLHASH_* layout knobs pick one), so both spellings are listed:
+# an A/B of a layout knob must not also move the entries out of the block.
+#
+# Names that a build does not define are skipped silently (RandomX on folds
+# the sha256d/scrypt scan drivers into scanhash_dispatch; RandomX off keeps
+# scanhash_sha256d / scanhash_scrypt). Test T32 checks that the anchor is
+# page aligned and the required names below follow it in this order -- a
+# renamed hot function fails it instead of silently falling out of place.
+#
+# primo_hot_entries_anchor (miner.cpp) is a second page-aligned anchor, 0xc60
+# bytes long, in front of the CLHash entries: they and everything behind them
+# keep fixed page offsets however scanhash_verus changes size (size changes
+# there cost one Samsung core 1.0% and another 0.6% before it). T32 checks it.
+primo_hot_anchor
+scanhash_verus
+_ZZ14scanhash_verusENK3$_0clEPjPKh
+primo_hot_entries_anchor
+verusclhash_port2_2_x2f_native_asm_js
+verusclhash_port2_2_x2f_native_asm_jp
+verusclhash_port2_2_x2_native_asm_js
+verusclhash_port2_2_x2_native_asm_jp
+verusclhash_port2_2_native_asm_pr
+verusclhash_port2_2_native_a55_pr
+verusclhash_port2_2_x2f_native_v23_js
+verusclhash_port2_2_x2f_native_v23_jp
+verusclhash_port2_2_x2_native_v23_js
+verusclhash_port2_2_x2_native_v23_jp
+verusclhash_port2_2_native_v23_pr
+verusclhash_port2_2_native_v23a55_pr
+haraka512_keyed_native
+scanhash_sha256d
+sha256d_dual_asm
+sha256d_scan_asm
+sha256d_dual_asm_nopre
+sha256d_scan_asm_nopre
+sha256d_one_state
+scanhash_scrypt
+scrypt_core_soa5
+scrypt_core_soa4
+scrypt_core
+blockmix_soa5
+salsa208_soa_x1
+salsa208_soa
+scrypt_blockmix_asm
+scrypt_1024_1_1_256_dual
+miner_thread
+scanhash_dispatch

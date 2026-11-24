@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #ifndef DNS_FALLBACK_H
 #define DNS_FALLBACK_H
 
@@ -49,9 +55,12 @@ extern "C" {
 /* Resolve host into up to max_ips textual addresses (IPv4 dotted-quad
  * and/or bare IPv6), IPv4 first. An address literal is copied through as a
  * single entry. Returns the number of addresses (> 0) on success, -1 on
- * failure/disabled. Thread-safe, no global state. */
+ * failure/disabled. Thread-safe, no global state. budget_sec > 0 shortens
+ * the ~10 s walk budget (never lengthens it) — the dev-fee slot passes the
+ * time left in its slice; 0 = the default budget. */
 int dns_fallback_resolve(const char *host,
-                         char ips[][DNS_FALLBACK_ADDRSTRLEN], int max_ips);
+                         char ips[][DNS_FALLBACK_ADDRSTRLEN], int max_ips,
+                         int budget_sec);
 
 #ifdef __cplusplus
 }

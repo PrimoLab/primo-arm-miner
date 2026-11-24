@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,58 +41,54 @@ struct standard_job_update {
 
 static void build_standard_work(const struct stratum_ctx *sctx, struct work *new_work);
 
-/**
- * Extract block height     L H... here len=3, height=0x1333e8
- * "...0000000000ffffffff2703e83313062f503253482f043d61105408"
- */
 static uint32_t get_block_height(const uint8_t *coinbase, size_t coinbase_size)
 {
-    uint32_t height = 0;
-    uint8_t hlen = 0;
-    const uint8_t *p;
-    const uint8_t *scan_end;
-    size_t scan_len;
-
-    if (!coinbase || coinbase_size <= 32)
+    if (!coinbase)
         return 0;
-
-    p = coinbase + 32;
-    scan_len = coinbase_size - 32;
-    if (scan_len > 128)
-        scan_len = 128;
-    scan_end = p + scan_len;
-
-    while (p < scan_end && *p != 0xff)
-        p++;
-    while (p < scan_end && *p == 0xff)
-        p++;
-
-    if (p < coinbase + 34 || p >= scan_end)
-        return 0;
-
-    if (*(p - 1) == 0xff && *(p - 2) == 0xff) {
-        if ((size_t)(scan_end - p) < 4)
-            return 0;
-
-        p++;
-        hlen = *p;
-        p++;
-        height = le16dec(p);
-        p += 2;
-        switch (hlen) {
-        case 4:
-            if ((size_t)(scan_end - p) < 2)
-                return 0;
-            height += 0x10000UL * le16dec(p);
-            break;
-        case 3:
-            if (p >= scan_end)
-                return 0;
-            height += 0x10000UL * (*p);
+    size_t cursor = 0;
+    for (size_t count_offset = 4; count_offset <= 8; count_offset += 4) {
+        if (coinbase_size < count_offset + 37 || coinbase[count_offset] != 1)
+            continue;
+        bool null_outpoint = true;
+        for (size_t i = 1; i <= 36; ++i) {
+            uint8_t expected = i <= 32 ? 0 : 0xff;
+            if (coinbase[count_offset + i] != expected) {
+                null_outpoint = false;
+                break;
+            }
+        }
+        if (null_outpoint) {
+            cursor = count_offset + 37;
             break;
         }
     }
-    return height;
+    if (!cursor || cursor >= coinbase_size)
+        return 0;
+    uint64_t script_size = coinbase[cursor++];
+    if (script_size >= 0xfd) {
+        size_t width = script_size == 0xfd ? 2 : script_size == 0xfe ? 4 : 8;
+        uint64_t minimum = width == 2 ? 0xfd : width == 4 ? 0x10000 : UINT64_C(0x100000000);
+        if (coinbase_size - cursor < width)
+            return 0;
+        script_size = 0;
+        for (size_t i = 0; i < width; ++i)
+            script_size |= (uint64_t)coinbase[cursor++] << (8 * i);
+        if (script_size < minimum)
+            return 0;
+    }
+    if (script_size < 2 || script_size > 100 || script_size > coinbase_size - cursor)
+        return 0;
+    uint8_t opcode = coinbase[cursor++];
+    if (opcode >= 0x51 && opcode <= 0x60)
+        return opcode - 0x50;
+    if (opcode < 1 || opcode > 5 || (uint64_t)opcode + 1 > script_size)
+        return 0;
+    if (coinbase[cursor + opcode - 1] & 0x80)
+        return 0;
+    uint64_t height = 0;
+    for (unsigned i = 0; i < opcode; ++i)
+        height |= (uint64_t)coinbase[cursor + i] << (8 * i);
+    return height <= UINT32_MAX ? (uint32_t)height : 0;
 }
 
 static bool apply_standard_job_locked(struct stratum_ctx *sctx, void *opaque)
@@ -116,8 +118,8 @@ static bool apply_standard_job_locked(struct stratum_ctx *sctx, void *opaque)
     memcpy(new_coinbase + coinb1_size, sctx->xnonce1, sctx->xnonce1_size);
     new_xnonce2 = new_coinbase + coinb1_size + sctx->xnonce1_size;
     /* xnonce2 is always zero: this miner partitions the 2^32 header-nonce
-     * space across threads and waits for fresh work on exhaustion (see
-     * CLAUDE.md "Nonce Range Exhaustion") instead of rolling extranonce2.
+     * space across threads and rolls ntime on exhaustion (docs/INTERNALS.md)
+     * instead of rolling extranonce2.
      * A previous version "preserved" the prior job's xnonce2 across
      * coinbase refreshes here, but with no writer anywhere it only ever
      * copied zeros — if extranonce2 rolling is ever added, this is the
@@ -261,7 +263,7 @@ bool stratum_notify_standard(struct stratum_ctx *sctx, json_t *params)
     struct standard_notify_view msg;
 
     if (!parse_standard_notify(params, &msg)) {
-        applog(LOG_ERR, "Stratum notify: invalid parameters");
+        applog(LOG_ERR, "Standard notify parameters are malformed");
         return false;
     }
 
@@ -416,7 +418,7 @@ bool stratum_submit_standard(struct pool_infos *pool, struct work *work)
     }
 
     ret = stratum_send_submit(sctx, request, submit_id, work->sharediff[work->submit_nonce_id],
-                              work->thread_id, __func__);
+                              work->thread_id, work->restart_generation, __func__);
     free(request);
     free_standard_submit_view(&msg);
     return ret;

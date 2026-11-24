@@ -1,4 +1,10 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * sha256_neon.h - ARM NEON SHA256 for Bitcoin mining
  *
  * Optimized for ARM SBCs (Raspberry Pi, Orange Pi, etc.) and
@@ -6,7 +12,7 @@
  *
  * Supports:
  * - ARMv8 SHA256 crypto extensions (hardware acceleration)
- * - ARM NEON SIMD fallback for older devices
+ * - a scalar C fallback for CPUs without them
  *
  * Bitcoin uses SHA256d (double SHA256) on 80-byte block headers.
  */

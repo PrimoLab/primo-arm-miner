@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #ifndef STRATUM_INTERNAL_H
 #define STRATUM_INTERNAL_H
 
@@ -23,14 +29,21 @@ struct stratum_protocol_ops {
     bool (*handle_notify)(struct stratum_ctx *sctx, json_t *params);
     bool (*handle_set_target)(struct stratum_ctx *sctx, json_t *params);
     bool (*submit_share)(struct pool_infos *pool, struct work *work);
-    /* Optional: ping the pool when the message loop has received nothing for
-     * STRATUM_IDLE_KEEPALIVE_SEC. NULL = protocol needs no keepalive. */
+    /* Optional: ping the pool when this client has SENT nothing for
+     * STRATUM_IDLE_KEEPALIVE_SEC (jobs arriving do not count: a pool drops a
+     * client that never writes). NULL = protocol needs no keepalive. */
     bool (*idle_keepalive)(struct stratum_ctx *sctx);
 };
 
-/* Idle interval before idle_keepalive fires. Monero pools drop connections
- * quiet for a few minutes; jobs normally arrive well inside this bound. */
+/* Send-idle interval before idle_keepalive fires. Monero pools drop clients
+ * that have sent nothing for a few minutes (a slow miner can go that long
+ * between shares even while jobs keep arriving). */
 #define STRATUM_IDLE_KEEPALIVE_SEC 60
+
+/* client.reconnect requests honoured at once when each arrives inside the
+ * handshake (before a setup completes); past this many in a row the next
+ * one counts as a failed setup (retry pause / failover). */
+#define STRATUM_MAX_HANDSHAKE_RECONNECTS 3
 
 struct stratum_runtime_stats {
     uint64_t work_updates_total;
@@ -59,6 +72,12 @@ struct stratum_api_pool_snapshot {
     uint32_t rejected_count;  /* per-pool rejected count for this pool index */
     time_t last_share_time;
     double best_share;
+    /* The pool's strings, copied under stratum_work_lock: client.reconnect
+     * and the dev-fee retarget rewrite them while the API reads. */
+    char name[64];
+    char url[512];
+    char short_url[64];
+    char user[192];
 };
 
 typedef bool (*stratum_job_apply_fn)(struct stratum_ctx *sctx, void *opaque);
@@ -68,6 +87,7 @@ bool stratum_notify_standard(struct stratum_ctx *sctx, json_t *params);
 #ifdef PRIMO_RANDOMX
 /* Monero/RandomX dialect (stratum_xmr.cpp + login in stratum_handshake.cpp) */
 bool xmr_stratum_handle_job(struct stratum_ctx *sctx, json_t *params);
+bool xmr_stratum_handle_job_notify(struct stratum_ctx *sctx, json_t *params);
 bool xmr_stratum_submit(struct pool_infos *pool, struct work *work);
 char *xmr_build_request_line(const char *method, uint32_t id, json_t *params);
 bool xmr_stratum_login(struct stratum_ctx *sctx, const char *user, const char *pass);
@@ -97,12 +117,16 @@ bool stratum_set_extranonce(struct stratum_ctx *sctx, const char *xnonce1, int x
 bool stratum_set_url(struct stratum_ctx *sctx, const char *url);
 void stratum_store_session_id(struct stratum_ctx *sctx, const char *session_id);
 void stratum_store_next_diff(struct stratum_ctx *sctx, double diff);
+/* Like stratum_store_next_diff, plus the pool's exact target (work->target
+ * layout) for the next job to scan against; diff stays its display value. */
+void stratum_store_next_target(struct stratum_ctx *sctx, double diff, const uint32_t target[8]);
 void stratum_set_authenticated(struct stratum_ctx *sctx, bool authenticated);
 bool stratum_is_authenticated(const struct stratum_ctx *sctx);
 void stratum_close_transport(struct stratum_ctx *sctx);
 void stratum_request_shutdown(struct stratum_ctx *sctx);
 void stratum_reset_session_runtime(struct stratum_ctx *sctx);
 bool stratum_socket_full(curl_socket_t sock, int timeout);
+time_t stratum_monotonic_seconds(void);
 char *stratum_recv_line_timeout(struct stratum_ctx *sctx, int timeout, bool *timed_out, bool log_timeout);
 bool stratum_copy_work(struct work *work_out);
 bool stratum_has_published_work(void);
@@ -122,8 +146,14 @@ void stratum_init_context(struct stratum_ctx *sctx, int pooln, bool is_verus_pro
 void stratum_destroy_context(struct stratum_ctx *sctx);
 
 uint32_t stratum_submit_id_next(struct stratum_ctx *sctx);
+enum stratum_send_result { STRATUM_SEND_OK, STRATUM_SEND_FAILED, STRATUM_SEND_STALE };
+enum stratum_send_result stratum_send_share_line(struct stratum_ctx *sctx, const char *s,
+                                                 uint32_t restart_generation);
 bool stratum_send_submit(struct stratum_ctx *sctx, const char *line, uint32_t submit_id, double sharediff,
-    int thread_id, const char *label);
+    int thread_id, uint32_t restart_generation, const char *label);
+bool stratum_check_pending_submits(struct stratum_ctx *sctx);
+bool stratum_revert_redirect(struct stratum_ctx *sctx);
+const char *stratum_printable(const char *s, char *out, size_t out_len);
 void stratum_publish_work(const struct work *new_work, bool clean);
 bool stratum_commit_job_update(struct stratum_ctx *sctx, stratum_job_apply_fn apply_job_locked,
     stratum_work_build_fn build_work_locked, void *opaque, bool clean);

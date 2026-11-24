@@ -1,4 +1,11 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+ * Copyright (C) 2026 PrimoLab (primolab.dev), for the changes and
+ * additions described below.
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * CLHash for VerusHash v2.2 — ARM NEON interface and inline helpers.
  * The hashing core is a translation of the Verus CLHash variant,
  * Copyright (c) 2018 Michael Toutonghi (Apache-2.0, see
@@ -30,12 +37,145 @@
 #define CLHASH_ASM_XOR_LOW32 1
 #endif
 
+// CLHash's "mulhrs" (x86 PMULHRSW: (a * b + 0x4000) >> 15 per signed 16-bit
+// lane). Every entry that scans computes it with SQRDMULH, which gives the
+// same value in every case but one: -32768 x -32768 saturates to 0x7fff where
+// PMULHRSW wraps to 0x8000. That lane pair turns up in about 1.1 hashes in
+// 10^7, and in about 4 in 10^8 the hash then differs from the chain's
+// (measured; see docs/INTERNALS.md, "CLHash mulhrs").
+// PRIMO_CLHASH_EXACT_MULHRS (clhash_native_exact.c only) builds the exact
+// form: the same SQRDMULH with the one saturated lane flipped back. It costs
+// three vector operations per site and is used where a hash is decided for
+// good -- the re-check of a share before it is submitted -- never in a scan.
+#if defined(PRIMO_CLHASH_EXACT_MULHRS) && PRIMO_CLHASH_EXACT_MULHRS
+static inline int16x8_t verus_mulhrs_exact_s16(int16x8_t a, int16x8_t b)
+    __attribute__((always_inline));
+static inline int16x8_t verus_mulhrs_exact_s16(int16x8_t a, int16x8_t b)
+{
+    const int16x8_t lowest = vdupq_n_s16(INT16_MIN);
+    const uint16x8_t both = vandq_u16(vceqq_s16(a, lowest), vceqq_s16(b, lowest));
+    /* 0x7fff ^ 0xffff = 0x8000 in exactly the lanes that saturated */
+    return veorq_s16(vqrdmulhq_s16(a, b), vreinterpretq_s16_u16(both));
+}
+#define CLHASH_MULHRS(a, b) verus_mulhrs_exact_s16((a), (b))
+#else
+#define CLHASH_MULHRS(a, b) vqrdmulhq_s16((a), (b))
+#endif
+
 #ifndef CLHASH_ASM_CASE18_FIXEDCOUNT
 #define CLHASH_ASM_CASE18_FIXEDCOUNT 1
 #endif
 
 #ifndef CLHASH_ASM_CASE18_MASK_PTRS
 #define CLHASH_ASM_CASE18_MASK_PTRS 1
+#endif
+
+// Dispatch shape of the FUSED two-nonce CLHash (verusclhash_port2_2_x2f_native)
+// only. 1 = computed goto over a table of signed 32-bit label offsets (GNU
+// labels-as-values), 0 = the compiler's switch jump table. The 64 case-pair
+// bodies are identical either way; only the way the branch target is formed and
+// the resulting block placement change. Measured +2.72% on 4x A76 with clang-16
+// LTO (+4.58% on a clang-21 link, i.e. the direction is not one compiler
+// release), zero added R_AARCH64_RELATIVE relocations, x1/A55 unaffected.
+// clhash_native_noasm.c sets this to 0: keeping the plain switch on the
+// portable variant means VERUS_X2_SELFTEST=1 and the per-share full-hash
+// recheck compare two DIFFERENT dispatch shapes, which strengthens the
+// cross-check. Set to 0 project-wide for a one-flag A/B.
+// Journal layout for the TWO-CHAIN entries only. 1 = each round's two saved
+// key vectors are written adjacently; 0 (DEFAULT, see below) = the historical
+// split layout (two separate arrays). x1 always keeps the split layout --
+// interleaving it universally measured -0.70% on an A55.
+//
+// Measured on this RK3588 (reversed brackets, API KHS): A76 4T +0.471% over
+// 5 baseline vs 4 candidate runs with NO overlap (worst candidate beat best
+// baseline by 0.256%), A76 1T +0.568%, A55 4T +0.02% = flat. The candidate is
+// also far more repeatable (sd 1.1 vs 8.5 kH/s).
+//
+// DEFAULT OFF since the Exynos 9820 (S10+) measurement below, and since
+// re-measured as a LOSS everywhere once the hot code was pinned in place
+// (A76 -1.21%, Mongoose M3 -2.40%): the +0.47% above
+// predates that layout and no longer holds. Kept only as a documented,
+// reversible knob. The original reasons it was turned off:
+//   * Samsung Mongoose M4 (2x, cpu 6-7), thermally-matched runs, 60 s warmup:
+//     branch-with-pairs -0.98% vs base, branch-without-pairs -0.52%, i.e.
+//     **the paired journal alone costs the M4 ~0.2-0.5%**, the same direction
+//     in both rounds though at that device's noise floor (same-binary spread
+//     across rounds 0.34-0.6%).
+//   * The M4 runs PLAIN x2 (it is the one core excluded from fused dispatch),
+//     so unlike the computed goto, VERUS_FUSE=0 is not an escape hatch --
+//     this knob is the only thing that gates it.
+// Trading +0.47% on one big-core family for -0.2-0.5% on another, with no
+// understood mechanism (see the caveat below), is a bad deal for a shipping
+// miner. Re-enable per-device with PRIMO_EXTRA_CPPFLAGS if a test device ever
+// shows a clear win.
+//
+// HONEST CAVEAT: the STP/LDP pairing this layout was designed to enable is
+// NOT where the gain comes from. Inlined into the scanner the journal sits at
+// sp+4288.., outside the +-1024 scaled immediate range of LDP/STP q, so ZERO
+// pairs form; an out-of-line restore that DOES form 32 LDPs measured a dead
+// heat with the inlined one (0.04% apart). The win is therefore some other
+// layout/scheduling effect we have not identified -- treat it as fragile
+// until a second core family confirms it, and note it touches the PLAIN x2
+// path too, so VERUS_FUSE=0 is not an escape hatch for it.
+// The layout is a CONTRACT between the CLHash entries and the restore loop in
+// verus.cpp, so it must be defined for every TU at once:
+//   make PRIMO_EXTRA_CPPFLAGS=-DPRIMO_CLHASH_X2_JOURNAL_PAIRS=1
+// (CLHASH_EXTRA_FLAGS would reach only the CLHash TUs; the Makefile refuses it,
+// and the x2 symbol names -- CLHASH_X2_SYM below -- turn any other
+// half-application into a link error).
+#ifndef PRIMO_CLHASH_X2_JOURNAL_PAIRS
+#define PRIMO_CLHASH_X2_JOURNAL_PAIRS 0
+#endif
+
+#if PRIMO_CLHASH_X2_JOURNAL_PAIRS
+#define VERUS_X2_JSLOT_A(base, i) ((base) + 2 * (i))
+#define VERUS_X2_JSLOT_B(base, i) ((base) + 2 * (i) + 1)
+#else
+#define VERUS_X2_JSLOT_A(base, i) ((base) + (i))
+#define VERUS_X2_JSLOT_B(base, i) ((base) + (i))
+#endif
+
+// Restore mutated key slots from an UNTOUCHED copy of the key instead of from
+// a per-round journal of saved values -- for the SINGLE-CHAIN (x1) entry only.
+//
+// The journal exists only so FixKey can put back what CLHash overwrote, but
+// the pristine value of every slot is also sitting in a clean copy of the key.
+// Dropping it removes 64 vector STORES per hash; restore becomes
+// `key[slot] = pristine[slot]`. The 16-bit slot-index arrays are still written
+// -- they are what says WHICH slots to fix. Restore also becomes
+// ORDER-INDEPENDENT (rewriting a repeated slot with its pristine value is
+// idempotent), so the reverse-order rule does not apply to this path.
+//
+// x1 ONLY, and that is the whole point: measured with it applied to every
+// entry, **A55 4T +3.22%** (2272.4 -> 2345.5 kH/s, disjoint ranges) but
+// **A76 4T -0.62%**. Restricted to x1 the measured result is A55 4T +3.13%,
+// A55 1T +3.26%, A76 4T -0.177% (n=3 each; the big-core cost is layout, not
+// the CLHash body -- the fused x2f symbol is byte-identical), and **all-core
+// 8T +1.46%**, which beats the per-cluster arithmetic (+0.74%) because the
+// deleted stores also take traffic off the shared L3/memory path. The in-order LITTLE core retires one store per cycle and
+// gains from deleting 64 of them; the out-of-order big core does not care
+// about the stores and does care about the extra 8,832-byte L1 footprint and
+// the random pristine loads. Since LITTLE cores run x1 and big cores run
+// x2/x2f, making the journal a compile-time property of the ENTRY gives each
+// core type its best form out of ONE binary -- no third TU (the _asm/_noasm
+// split costs ~40 KB) and no runtime dispatch. The x2/x2f entries still
+// WRITE their journal and are byte-identical to before, but the shipping
+// scanner restores their keys from the pristine copy too (restore_cl_key_slots
+// in verus.cpp); the journal is READ only in PRIMO_CLHASH_X2_JOURNAL_PAIRS=1
+// builds.
+//
+// The x1 entries record only the mutated slot indices, and restore_cl_key_slots()
+// in verus.cpp restores those slots from the pristine key copy.
+#ifdef PRIMO_CLHASH_X1_PRISTINE_RESTORE
+#error "PRIMO_CLHASH_X1_PRISTINE_RESTORE was removed: x1 always restores from the pristine key copy"
+#endif
+
+#ifndef PRIMO_CLHASH_COMPUTED_GOTO
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#define PRIMO_CLHASH_COMPUTED_GOTO 1
+#else
+#define PRIMO_CLHASH_COMPUTED_GOTO 0
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -84,7 +224,11 @@ static inline uint64_t precompReduction64_native(uint64x2_t A) {
     // _mm_shuffle_epi8 does table lookup
 
     // Shuffle table for GF(2^64) reduction
-    static const int8x16_t shuffle_table = (int8x16_t){0, 27, 54, 45, 108, 119, 90, 65,
+    // Brace init, NOT a compound literal `(int8x16_t){...}`: GCC rejects a
+    // compound literal as a static initializer ("initializer element is not
+    // constant") and that single line was the ONLY thing standing between this
+    // file and a working GCC build. Clang accepts both forms identically.
+    static const int8x16_t shuffle_table = {0, 27, 54, 45, 108, 119, 90, 65,
                                                         (int8_t)216, (int8_t)195, (int8_t)238, (int8_t)245,
                                                         (int8_t)180, (int8_t)175, (int8_t)130, (int8_t)153};
 
@@ -126,6 +270,10 @@ static inline uint64_t precompReduction64_native(uint64x2_t A) {
 //   x2  = verusclhash_port2_2_x2_native    two interleaved nonce chains
 //   x2f = verusclhash_port2_2_x2f_native   x2 with one fused 64-way dispatch
 //
+// All three carry a second name component after the suffix -- the journal
+// layout tag, see CLHASH_X1_SYM / CLHASH_X2_SYM below -- so reach them
+// through those macros, not by spelling the name out.
+//
 // clhash_native.c defines whichever variant CLHASH_SYM_SUFFIX selects (default
 // _asm); clhash_native_noasm.c sets the suffix to _noasm + the CLHASH_ASM_*=0
 // macros and #includes clhash_native.c.
@@ -133,18 +281,45 @@ static inline uint64_t precompReduction64_native(uint64x2_t A) {
 #define CLHASH_CAT_(a, b) CLHASH_CAT2_(a, b)
 #define CLHASH_SYM(name) CLHASH_CAT_(name, CLHASH_SYM_SUFFIX)
 
+// THE ENTRY NAMES ENCODE THEIR JOURNAL LAYOUT, ON PURPOSE.
+//
+// The x1 entries carry _pr: pristine restore, no journal of values.
+//
+// The two-chain entries carry the same kind of tag for
+// PRIMO_CLHASH_X2_JOURNAL_PAIRS, the contract between the x2/x2f entries
+// (adjacent or split journal) and verus.cpp's restore loop -- reach them
+// through CLHASH_X2_SYM:
+//
+//   _js = split journal (two arrays, default)
+//   _jp = paired journal (one array, 2i/2i+1)
+//
+// tests/run_tests.sh T8 matches the fused entry by either tag and FAILS (not
+// skips) when no fused entry is in the binary, so the rename cannot silently
+// disable that gate.
+#define CLHASH_X1_LAYOUT_TAG _pr
+#define CLHASH_X1_SYM(name) CLHASH_CAT_(name, CLHASH_X1_LAYOUT_TAG)
+#if PRIMO_CLHASH_X2_JOURNAL_PAIRS
+#define CLHASH_X2_LAYOUT_TAG _jp
+#else
+#define CLHASH_X2_LAYOUT_TAG _js
+#endif
+#define CLHASH_X2_SYM(name) CLHASH_CAT_(name, CLHASH_X2_LAYOUT_TAG)
+
 #define CLHASH_DECLARE_VARIANT(sfx)                                                             \
-    uint64_t verusclhash_port2_2_native##sfx(void *random, const unsigned char buf[64],         \
+    uint64_t CLHASH_X1_SYM(verusclhash_port2_2_native##sfx)(void *random,                       \
+        const unsigned char buf[64],                                                            \
         uint64_t keyMask, uint16_t *__restrict fixrand, uint16_t *__restrict fixrandex,          \
         uint64x2_t *g_prand, uint64x2_t *g_prandex);                                             \
-    void verusclhash_port2_2_x2_native##sfx(void *__restrict random1, void *__restrict random2,  \
+    void CLHASH_X2_SYM(verusclhash_port2_2_x2_native##sfx)(void *__restrict random1,            \
+        void *__restrict random2,                                                                \
         const unsigned char buf1[64], const unsigned char buf2[64], uint64_t keyMask,            \
         uint16_t *__restrict fixrand1, uint16_t *__restrict fixrandex1,                          \
         uint64x2_t *__restrict g_prand1, uint64x2_t *__restrict g_prandex1,                      \
         uint16_t *__restrict fixrand2, uint16_t *__restrict fixrandex2,                          \
         uint64x2_t *__restrict g_prand2, uint64x2_t *__restrict g_prandex2,                      \
         uint64_t *__restrict result1, uint64_t *__restrict result2);                             \
-    void verusclhash_port2_2_x2f_native##sfx(void *__restrict random1, void *__restrict random2, \
+    void CLHASH_X2_SYM(verusclhash_port2_2_x2f_native##sfx)(void *__restrict random1,           \
+        void *__restrict random2,                                                                \
         const unsigned char buf1[64], const unsigned char buf2[64], uint64_t keyMask,            \
         uint16_t *__restrict fixrand1, uint16_t *__restrict fixrandex1,                          \
         uint64x2_t *__restrict g_prand1, uint64x2_t *__restrict g_prandex1,                      \
@@ -154,6 +329,41 @@ static inline uint64_t precompReduction64_native(uint64x2_t A) {
 
 CLHASH_DECLARE_VARIANT(_asm)
 CLHASH_DECLARE_VARIANT(_noasm)
+// VerusHash 2.3 (solution version 9): the _asm bodies plus the v2.3 step,
+// built by clhash_native_v23.c. verus.cpp picks them per job.
+CLHASH_DECLARE_VARIANT(_v23)
+
+// The exact v2.3 x1 entry (clhash_native_v23_exact.c): the v2.3 twin of
+// verusclhash_port2_2_native_exact below, for the share re-check.
+uint64_t CLHASH_X1_SYM(verusclhash_port2_2_native_v23exact)(void *random,
+    const unsigned char buf[64], uint64_t keyMask,
+    uint16_t *__restrict fixrand, uint16_t *__restrict fixrandex,
+    uint64x2_t *g_prand, uint64x2_t *g_prandex);
+
+// Fourth x1 entry: the portable body with the EXACT mulhrs (see CLHASH_MULHRS
+// above), built by clhash_native_exact.c, which builds nothing else. Not a
+// scan entry: verus.cpp re-checks a share with it before submitting, so no
+// hash goes out that the chain would compute differently.
+uint64_t CLHASH_X1_SYM(verusclhash_port2_2_native_exact)(void *random,
+    const unsigned char buf[64], uint64_t keyMask,
+    uint16_t *__restrict fixrand, uint16_t *__restrict fixrandex,
+    uint64x2_t *g_prand, uint64x2_t *g_prandex);
+
+// Third x1 entry: the same body recompiled under target("tune=cortex-a55") --
+// a schedule, not a new ISA. Only the _asm TU builds it (see
+// CLHASH_BUILD_A55_ENTRY in clhash_native.c), so it is not part of
+// CLHASH_DECLARE_VARIANT, but it IS an x1 entry and so carries the journal
+// layout tag like the others. verus.cpp selects it per thread via
+// verus_use_a55_tune_for_current_cpu().
+uint64_t CLHASH_X1_SYM(verusclhash_port2_2_native_a55)(void *random,
+    const unsigned char buf[64], uint64_t keyMask,
+    uint16_t *__restrict fixrand, uint16_t *__restrict fixrandex,
+    uint64x2_t *g_prand, uint64x2_t *g_prandex);
+// Its VerusHash 2.3 twin, built by clhash_native_v23.c.
+uint64_t CLHASH_X1_SYM(verusclhash_port2_2_native_v23a55)(void *random,
+    const unsigned char buf[64], uint64_t keyMask,
+    uint16_t *__restrict fixrand, uint16_t *__restrict fixrandex,
+    uint64x2_t *g_prand, uint64x2_t *g_prandex);
 
 // =============================================================================
 // PHASE 1 OPTIMIZATION: Code size reduction helpers
@@ -271,7 +481,9 @@ static inline uint64x2_t xor_low32_lane_native_asm(uint64x2_t acc, uint32_t x) {
 // Computes:
 //   onekey = clmul((onekey ^ temp), (onekey ^ temp))
 //   acc ^= mulhrs(acc, onekey)
-// Returns updated onekey and updates *acc in place.
+// Returns updated onekey and updates *acc in place. mulhrs = SQRDMULH, which
+// saturates where x86's PMULHRSW wraps (the scan's accepted divergence; see
+// CLHASH_MULHRS above and docs/INTERNALS.md "CLHash mulhrs").
 static inline uint64x2_t case18_clmul_mulhrs_xor_native_asm(uint64x2_t *acc,
                                                              uint64x2_t onekey,
                                                              uint64x2_t temp)
@@ -296,7 +508,7 @@ static inline uint64x2_t case18_clmul_mulhrs_xor_native_asm(uint64x2_t *acc,
     const uint64x2_t add1 = veorq_u64(onekey, temp);
     onekey = clmul_native(add1, add1, 0x10);
     *acc = veorq_u64(vreinterpretq_u64_s16(
-        vqrdmulhq_s16(vreinterpretq_s16_u64(*acc), vreinterpretq_s16_u64(onekey))), *acc);
+        CLHASH_MULHRS(vreinterpretq_s16_u64(*acc), vreinterpretq_s16_u64(onekey))), *acc);
     return onekey;
 #endif
 }

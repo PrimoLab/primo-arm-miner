@@ -1,4 +1,9 @@
 #!/data/data/com.termux/files/usr/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PrimoLab (primolab.dev)
+# Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+# version 3 apply to this file: see the NOTICE file.
+
 #
 # Build a SELF-CONTAINED Android miner binary for the APK and stage it (+ libc++)
 # into jniLibs. The stock build_termux.sh binary dynamically links Termux's
@@ -20,14 +25,19 @@ JNI="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 bash "$ROOT/android/build_static_deps_termux.sh"
 
 # 2. sysroot-aware clang-16 wrappers (minted by build_termux.sh on first run)
+# Re-minted when they point at another toolchain than CLANG_PREFIX (they
+# embed its absolute path; an existing set used to win over a new prefix).
 W="$ROOT/.clang16-wrappers"
-if [ ! -x "$W/clang++" ]; then
-  echo "==> minting clang-16 wrappers via build_termux.sh"
-  CLANG_PREFIX="${CLANG_PREFIX:-$HOME/clang-16}" bash "$ROOT/build_termux.sh"
+WANT_PREFIX="${CLANG_PREFIX:-$HOME/clang-16}"
+if [ ! -x "$W/clang++" ] || ! grep -qF "\"$WANT_PREFIX/bin/clang++\"" "$W/clang++"; then
+  echo "==> minting clang-16 wrappers for $WANT_PREFIX via build_termux.sh"
+  CLANG_PREFIX="$WANT_PREFIX" bash "$ROOT/build_termux.sh"
 fi
 
 # RandomX (Monero) — build the vendored static lib on-device unless opted out.
-# Needs `pkg install cmake`. PRIMO_RANDOMX=0 skips it and drops the algorithm.
+# Needs `pkg install cmake`. PRIMO_RANDOMX=0 skips it and drops the algorithm
+# (CLI and bench builds only: build_apk_termux.sh refuses such a library,
+# because the app always offers Monero).
 PRIMO_RANDOMX="${PRIMO_RANDOMX:-1}"
 RANDOMX_LIB="$ROOT/third_party/RandomX/build/librandomx.a"
 RANDOMX_MAKEVARS=""
@@ -59,13 +69,13 @@ make -j"$(nproc)" $RANDOMX_MAKEVARS \
   PRIMO_EXTRA_CXXFLAGS="-I$SDEPS/include -DCURL_STATICLIB" \
   || echo "==> make exited nonzero (OK if only the throwaway link failed) — verifying objects"
 missing=0
-for s in src/*.cpp src/utils/*.cpp src/algorithm/*.c src/algorithm/*.S; do
-  [ -e "$s" ] || continue
-  # stratum_xmr / randomx_algo aren't compiled when PRIMO_RANDOMX=0.
-  if [ "$PRIMO_RANDOMX" = "0" ]; then
-    case "$s" in *stratum_xmr.cpp|*randomx_algo.cpp) continue;; esac
-  fi
-  o="${s%.*}.o"
+# The Makefile's own object list for this configuration: the relink below
+# must not pick up stale objects from a build with other options.
+# shellcheck disable=SC2086 # RANDOMX_MAKEVARS is a make argument list
+# (Only the *.o words: the Makefile may print a toolchain notice on stdout.)
+OBJS=$(make -s print-objects $RANDOMX_MAKEVARS CC="$W/clang" CXX="$W/clang++" | tr ' ' '\n' | grep '\.o$' | tr '\n' ' ')
+[ -n "$OBJS" ] || { echo "ERROR: make print-objects gave no object list" >&2; exit 1; }
+for o in $OBJS; do
   if [ ! -f "$o" ]; then
     echo "ERROR: compile failed — missing $o" >&2
     missing=1
@@ -84,8 +94,16 @@ echo "==> relinking static"
 #    suppress the implicit one; we bundle that exact lib next to the binary.
 #    mbedTLS archives follow libcurl (link order matters for static archives:
 #    curl pulls tls -> x509 -> crypto).
-"$W/clang++" $(ls src/*.o src/utils/*.o src/algorithm/*.o) \
+#    The hot hashing code is pinned at a page-aligned place (src/hot-symbols.txt).
+#    Linked with the wrapper's own link command MINUS its -rpath into Termux's
+#    prefix: libprimo.so must not carry a RUNPATH into another app's private
+#    directory (MinerService's LD_LIBRARY_PATH is what finds libc++_shared.so).
+LINK_CMD=$(sed -n 's/^  exec \(.*\) "\$@"$/\1/p' "$W/clang++" | head -1 | sed 's/ -Wl,-rpath,[^ ]*//g')
+[ -n "$LINK_CMD" ] || { echo "ERROR: cannot read the link command from $W/clang++" >&2; exit 1; }
+# shellcheck disable=SC2086 # OBJS is a word list of object paths
+eval "$LINK_CMD" $OBJS \
   -flto -pthread -fuse-ld=lld -nostdlib++ \
+  -Wl,--symbol-ordering-file=src/hot-symbols.txt -Wl,--no-warn-symbol-ordering \
   "$SDEPS/lib/libcurl.a" \
   "$SDEPS/lib/libmbedtls.a" "$SDEPS/lib/libmbedx509.a" "$SDEPS/lib/libmbedcrypto.a" \
   "$SDEPS/lib/libjansson.a" $RANDOMX_LINK_LIB \
@@ -94,6 +112,11 @@ echo "==> relinking static"
 
 echo "==> NEEDED (want only libm/libc++/libdl/libc):"
 readelf -d primo-arm-miner | grep NEEDED
+if readelf -d primo-arm-miner | grep -q 'RUNPATH\|RPATH'; then
+  echo "ERROR: libprimo.so has a RUNPATH/RPATH:" >&2
+  readelf -d primo-arm-miner | grep 'RUNPATH\|RPATH' >&2
+  exit 1
+fi
 
 # 5. stage libprimo.so + libc++_shared.so (the NEEDED name — MinerService sets
 #    LD_LIBRARY_PATH to this dir) into jniLibs

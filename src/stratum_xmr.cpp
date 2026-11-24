@@ -1,19 +1,25 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Monero/RandomX stratum dialect for Primo ARM Miner.
- * Copyright (C) 2026 primo-arm-miner contributors.
  *
  * Monero pools do not speak bitcoin-style stratum: there is a single "login"
  * call (handled in stratum_handshake.cpp) whose reply carries the first job,
  * new work arrives as "job" notifications with the params being the job
  * object itself, and shares are submitted as {id, job_id, nonce, result}
  * where result is the full 32-byte RandomX hash. The nonce lives at byte
- * offset 39 of the hashing blob. See docs/RANDOMX_M2_PLAN.md.
+ * offset 39 of the hashing blob. See docs/INTERNALS.md.
  */
 
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "miner.h"
 #include "stratum_internal.h"
@@ -22,27 +28,6 @@
 
 #include "randomx_algo.h"
 
-/* Like stratum_build_request_line but with the "jsonrpc":"2.0" member the
- * Monero pool dialect expects. Steals the params reference. */
-char *xmr_build_request_line(const char *method, uint32_t id, json_t *params)
-{
-    json_t *req = json_object();
-    char *line = NULL;
-
-    if (!req) {
-        if (params)
-            json_decref(params);
-        return NULL;
-    }
-    json_object_set_new(req, "id", json_integer(id));
-    json_object_set_new(req, "jsonrpc", json_string("2.0"));
-    json_object_set_new(req, "method", json_string(method));
-    json_object_set_new(req, "params", params ? params : json_object());
-    line = json_dumps(req, 0);
-    json_decref(req);
-    return line;
-}
-
 struct xmr_job_view {
     char *job_id;
     uint8_t blob[RANDOMX_BLOB_MAX];
@@ -50,7 +35,6 @@ struct xmr_job_view {
     uint64_t target64;
     double diff;
     uint8_t seed[32];
-    bool have_seed;
     uint32_t height;
 };
 
@@ -106,6 +90,19 @@ static bool xmr_parse_job_view(json_t *job, struct xmr_job_view *v)
     }
     if (!stratum_check_job_id_length(job_id, "RandomX job"))
         return false;
+    /* An optional "algo" names the job's variant. Only rx/0 is mined here
+     * (xmrig's names for it); a job for another one -- an algo-switching
+     * pool, a rx/wow port -- hashed as rx/0 would be 100% bad shares. */
+    {
+        const char *algo = json_string_value(json_object_get(job, "algo"));
+        if (algo && strcasecmp(algo, "rx/0") != 0 && strcasecmp(algo, "randomx") != 0 &&
+            strcasecmp(algo, "rx") != 0) {
+            char shown[64];
+            applog(LOG_ERR, "RandomX job: algo '%s' is not rx/0 -- rejecting job",
+                   stratum_printable(algo, shown, sizeof(shown)));
+            return false;
+        }
+    }
 
     size_t blob_hex_len = strlen(blob);
     if ((blob_hex_len & 1) != 0 || blob_hex_len / 2 > sizeof(v->blob) ||
@@ -118,7 +115,8 @@ static bool xmr_parse_job_view(json_t *job, struct xmr_job_view *v)
         return false;
 
     if (!xmr_parse_target(target, &v->target64, &v->diff)) {
-        applog(LOG_ERR, "RandomX job: bad target '%s'", target);
+        char shown[64];
+        applog(LOG_ERR, "RandomX job: bad target '%s'", stratum_printable(target, shown, sizeof(shown)));
         return false;
     }
 
@@ -134,7 +132,6 @@ static bool xmr_parse_job_view(json_t *job, struct xmr_job_view *v)
     }
     if (!stratum_decode_hex_field(v->seed, seed, 32, "RandomX job", "seed_hash"))
         return false;
-    v->have_seed = true;
 
     if (json_is_integer(height_val))
         v->height = (uint32_t)json_integer_value(height_val);
@@ -200,18 +197,56 @@ bool xmr_stratum_handle_job(struct stratum_ctx *sctx, json_t *params)
      * dataset (~14 s, rare — every ~2.8 days). randomx_set_seed is a no-op
      * for an unchanged seed; on a real change it quiesces mining threads
      * itself (work-generation bump + they block on the rx lock). */
-    if (v.have_seed)
-        randomx_set_seed(v.seed, 32);
+    randomx_set_seed(v.seed, 32);   /* the parse rejects a seedless job */
 
+    /* The publish logs the job ("New work: block N, job ID, diff D", as for
+     * every other algorithm); a second line here said the same thing again. */
     bool ok = stratum_commit_job_update(sctx, xmr_apply_job_locked, build_xmr_work,
                                         &v, true);
-    if (ok)
-        applog(LOG_INFO, "New RandomX job %s, diff %.0f%s%u",
-               sctx->job.job_id ? sctx->job.job_id : "?", sctx->job.diff,
-               v.height ? ", height " : "", v.height);
 
     free(v.job_id);  /* NULL if ownership moved */
     return ok;
+}
+
+/* "job" notifications. One arriving before the login reply would be built
+ * with the previous session's nonce ownership (the reply is what sets
+ * xmr_nicehash), so it is held for xmr_stratum_login to apply. Only the
+ * newest is kept: a later job supersedes an earlier one. It is validated
+ * BEFORE it is held, exactly as a job after the login is: a bad one fails
+ * here, which ends the login wait and reconnects (the handshake treats a
+ * failed interleaved message as fatal), instead of being held, rejected
+ * after the login with a warning, and leaving a logged-in session with no
+ * work until the pool's next job. */
+bool xmr_stratum_handle_job_notify(struct stratum_ctx *sctx, json_t *params)
+{
+    if (sctx->xmr_awaiting_login) {
+        struct xmr_job_view check;
+        bool valid = xmr_parse_job_view(params, &check);
+        free(check.job_id);
+        if (!valid) {
+            applog(LOG_ERR, "RandomX: invalid job before the login reply, reconnecting");
+            return false;
+        }
+        if (sctx->xmr_prelogin_job)
+            json_decref(sctx->xmr_prelogin_job);
+        sctx->xmr_prelogin_job = json_incref(params);
+        if (opt_debug)
+            applog(LOG_DEBUG, "RandomX: job arrived before the login reply, holding it");
+        return true;
+    }
+    return xmr_stratum_handle_job(sctx, params);
+}
+
+/* sctx->session_id is swapped (the old string freed) by the service thread on
+ * every login, under stratum_work_lock. A submit runs on a miner thread, so it
+ * copies the id under the same lock; the service thread's own keepalive needs
+ * no lock. */
+static json_t *xmr_session_id_copy(struct stratum_ctx *sctx)
+{
+    pthread_mutex_lock(&stratum_work_lock);
+    json_t *id = json_string(sctx->session_id ? sctx->session_id : "");
+    pthread_mutex_unlock(&stratum_work_lock);
+    return id;
 }
 
 bool xmr_stratum_submit(struct pool_infos *pool, struct work *work)
@@ -238,8 +273,7 @@ bool xmr_stratum_submit(struct pool_infos *pool, struct work *work)
     params = json_object();
     if (!params)
         return false;
-    json_object_set_new(params, "id",
-                        json_string(sctx->session_id ? sctx->session_id : ""));
+    json_object_set_new(params, "id", xmr_session_id_copy(sctx));
     json_object_set_new(params, "job_id", json_string(work->job_id));
     json_object_set_new(params, "nonce", json_string(nonce_hex));
     json_object_set_new(params, "result", json_string(result_hex));
@@ -250,7 +284,7 @@ bool xmr_stratum_submit(struct pool_infos *pool, struct work *work)
         return false;
 
     ok = stratum_send_submit(sctx, line, submit_id, work->sharediff[nonce_id],
-                             work->thread_id, "randomx");
+                             work->thread_id, work->restart_generation, "randomx");
     free(line);
     return ok;
 }
@@ -275,7 +309,7 @@ bool xmr_stratum_keepalive(struct stratum_ctx *sctx)
     ok = stratum_send_line(sctx, line);
     free(line);
     if (opt_debug && ok)
-        applog(LOG_DEBUG, "randomx: sent keepalived (idle pool)");
+        applog(LOG_DEBUG, "randomx: sent keepalived (nothing sent for a while)");
     return ok;
 }
 

@@ -1,4 +1,10 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * scrypt_neon.h - ARM NEON scrypt for cryptocurrency mining
  *
  * Optimized for ARM SBCs (Raspberry Pi, Orange Pi, etc.) and
@@ -29,8 +35,8 @@ extern "C" {
  * scrypt_1024_1_1_256 - Direct scrypt(N=1024, r=1, p=1) with 256-bit output
  * @input: 80-byte input
  * @output: 32-byte output
- * @midstate: Optional precomputed SHA256 midstate (NULL if not used)
- * @scratchpad: 128KB scratchpad
+ * @midstate: ignored (kept for the call signature); pass NULL
+ * @scratchpad: at least 128 KiB + 128 B (V plus one 128-byte block)
  *
  * Optimized entry point for Litecoin mining.
  */
@@ -57,6 +63,12 @@ int scanhash_scrypt(int thr_id, struct work *work, uint32_t max_hashes,
  * Returns 0 on success, -1 on error
  */
 int scrypt_init(int num_threads);
+
+/**
+ * scrypt_soft_sha - 1 when scrypt_init() chose the software SHA-256 for PBKDF2
+ * (no ARMv8 SHA2 instructions, or PRIMO_SCRYPT_SOFT_SHA=1)
+ */
+int scrypt_soft_sha(void);
 
 /**
  * scrypt_cleanup - Free scrypt resources

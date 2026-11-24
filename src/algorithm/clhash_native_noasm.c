@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
+ * Copyright (C) 2026 PrimoLab (primolab.dev), for the changes and
+ * additions described below.
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 // This TU recompiles clhash_native.c, whose hashing core carries Apache-2.0
 // translation ancestry (Copyright (c) 2018 Michael Toutonghi; CLHash
 // Copyright (c) 2017, 2018 Daniel Lemire and Owen Kaser) — see the header
@@ -18,5 +25,9 @@
 #define CLHASH_ASM_XOR_LOW32 0
 #define CLHASH_ASM_CASE18_FIXEDCOUNT 0
 #define CLHASH_ASM_CASE18_MASK_PTRS 0
+// The fused dispatcher also keeps the plain switch here: the selftest and the
+// per-share full-hash recheck then compare two different dispatch shapes
+// against each other, not two copies of the same one.
+#define PRIMO_CLHASH_COMPUTED_GOTO 0
 
 #include "clhash_native.c"

@@ -38,7 +38,11 @@ whole APK toolchain, whereas the standard NDK/aapt2/d8 are x86_64-only.
 
 ```bash
 # 1. one-time toolchain
-pkg install openjdk-17 kotlin aapt aapt2 d8 apksigner android-tools zip
+pkg install openjdk-17 kotlin aapt aapt2 d8 apksigner android-tools zip \
+            cmake wget make
+# The native build links with clang-16 from ~/clang-16. Build it once from
+# source (2-4 hours, ~15 GB free disk, ~8 GB RAM; see the script header):
+bash build_clang16_termux.sh
 
 # 2. build a SELF-CONTAINED native miner (static curl+jansson) and stage it +
 #    libc++ into jniLibs. The stock build_termux.sh binary is NOT usable in the
@@ -81,10 +85,20 @@ only place to *validate* mining performance. Container-specific gotchas:
   must link Termux's `libc++_shared.so` explicitly (`-nostdlib++`) because the
   driver's implicit `-lc++` resolves to the symbol-poor `/system/lib64`
   libc++.
+- **Pinned downloads:** the jansson, mbedTLS and curl source tarballs and the
+  `android.jar` platform stub are checked against a pinned SHA-256 before use
+  (cached copies too); a mismatch stops the build. To build another dependency
+  version, pass its hash as well (`CURL_VER=… CURL_SHA256=…`, likewise
+  `JANSSON_*`, `MBEDTLS_*`). An `android.jar` you supply with `ANDROID_JAR=` is
+  not checked (unless the file was missing and the script downloaded it there).
 - **DNS:** the app sandbox blocks `getaddrinfo` from a raw native subprocess
   ("Could not resolve host"), even though TCP works. `MinerService` resolves the
-  pool host on the JVM side and launches the miner with the IP
-  (`config.runtime.json`); `stratum+tcp` needs no hostname. Hostnames the JVM
+  pool hosts on the JVM side and launches the miner with every address as the
+  pool's `resolve` list (`config.runtime.<tag>-<n>.json`, one file per launch so a
+  stopped run's late DNS can't overwrite the next run's); the URL keeps its host
+  name, so TLS keeps SNI and a dead first address does not strand the pool.
+  Before each launch `config.json` is rebuilt from the active profile
+  (`profiles.json` is the source of truth). Hostnames the JVM
   can't pre-resolve (the compiled-in dev-fee pools, pool-directed
   `client.reconnect` targets) are covered by the miner's own **DNS fallback**
   (`src/utils/dns_fallback.c`): on a resolver failure it queries
@@ -148,10 +162,26 @@ The **Allow network monitoring** checkbox in Config controls the *bind address*:
 
 - **off** (default): API binds `127.0.0.1` — reachable only from this phone.
 - **on**: API binds `0.0.0.0` — other devices on the same wifi can query it,
-  e.g. a desktop ccminer-compatible monitor at `http://<phone-ip>:4068`. It stays
+  e.g. a desktop ccminer-compatible monitor pointed at `<phone-ip>:4068`
+  (plain TCP, not HTTP: `echo summary | nc <phone-ip> 4068`). It stays
   **read-only** (summary / threads / pool / hwinfo, etc. — no control commands).
 
 Takes effect the next time mining starts.
+
+### Power options
+
+Two options in Config (POWER), both **off** by default. They only ever **stop**
+mining; nothing restarts it by itself — press Start again.
+
+- **Only mine while charging**: mining stops when the charger is unplugged, and
+  Start is refused while the phone runs on battery.
+- **Stop when the battery is low** (5-95 %, default 20): on battery, mining
+  stops once the level reaches the set value. While charging it never stops.
+
+The reason shows on the dashboard ("STOPPED: battery low (20 %)") and in a
+notification that stays after the miner is gone. Changing an option while
+mining applies at once. Some phones on external power report themselves as
+unplugged; leave both off there.
 
 ## Status / TODO
 
@@ -164,32 +194,39 @@ Takes effect the next time mining starts.
 - [x] APK installs; foreground service execs the binary from `nativeLibraryDir`.
 - [x] **Self-contained native binary** via static curl+jansson + bundled libc++
       (`build_native_termux.sh`). NEEDED = libm/libc++/libdl/libc only.
-- [x] **DNS** resolved JVM-side, miner launched with pool IP (every `pools[]`
+- [x] **DNS** resolved JVM-side, miner launched with every address as the pool's `resolve` list (every `pools[]`
       entry is resolved, not just the primary, so failover works in the sandbox).
-- [x] Config UX: sectioned form (MINER / POOLS / MONITORING); algorithm is a
-      **dropdown**; each algo keeps its own pools/threads (`profiles.json`) so
-      switching algos repopulates that algo's data. Existing config.json (and v1
+- [x] Config UX: sectioned form (MINER / POOLS / MONITORING / POWER); algorithm is a
+      **dropdown**; each algo keeps its own pools/threads/CPUS (`profiles.json`) so
+      switching algos repopulates that algo's data. The optional **CPUS** field is
+      the miner's `cpu-list` (`taskset -c` syntax, e.g. `4-7` or `0,2,4-6`),
+      checked on SAVE against the device's CPUs and the thread count; a listed
+      CPU that Android withholds from the app at run time is left out by the
+      miner. Existing config.json (and v1
       single-pool profiles) auto-migrated. Miner unchanged — SAVE writes the
       ccminer-compatible `pools[]` config.json from the active algo. All app
-      config writes (`profiles.json`, `config.json`, `config.runtime.json`) are
+      config writes (`profiles.json`, `config.json`, `config.runtime.<tag>-<n>.json`) are
       atomic (`writeTextAtomic`: tmp + fsync + rename) so a kill/power loss
       mid-write can't corrupt the user's wallets/pools.
 - [x] **Pool failover**: primary + up to 3 failover pools per algo as removable
       cards, priority order = card order, riding the miner's existing failover.
       Blank failover user/pass inherit the primary's (top-level inheritance).
-      Each pool's `name` is set to its hostname so the API/dashboard show a
-      readable label even after the DNS→IP rewrite; the dashboard's pool line is
+      Each pool's `name` is set to its hostname (never the user:pass@ part of the
+      URL); the dashboard's pool line is
       the LIVE pool from the API (`pool` command), so a mid-run failover is
-      visible. Validated on this box: dead primary → failover → 17/17 accepted.
+      visible. Validated on a test device: dead primary → failover → 17/17 accepted.
 - [x] **Miner crash detection**: `MinerService` watches the subprocess exit and
-      stops the service with a note (`exitNote`); the dashboard shows
-      "STOPPED: MINER EXITED (CODE N)" instead of an eternal "connecting…".
+      stops the service with a note (`exitNote`); the dashboard shows the
+      reason: a fatal message or a pool problem from the miner's last lines,
+      "miner crashed (signal N)" for a signal death, else its last line
+      ("MINER EXITED (CODE N)" only when there is none) — instead of an
+      eternal "connecting…".
       The pill/status are driven by real service state (`MinerService.running`),
       which also fixed the brief post-Stop pill flicker.
 - [x] Save validation: blank primary pool URL is rejected with a toast instead
       of silently writing a config the miner can't use.
 - [x] **Per-algorithm coin-color accents** (`Palette.kt`): verus = Verus blue,
-      sha256d = Bitcoin orange, scrypt = Litecoin silver-blue, randomx = Monero
+      randomx = Monero orange, scrypt = Litecoin silver-blue, sha256d = Bitcoin
       orange (teal = fallback). Hero card (runtime gradient + algo badge),
       hashrate, MINING status, thread chips, START pill and the config page's
       headers/SAVE all re-tint live when the algorithm changes.
@@ -256,14 +293,14 @@ Takes effect the next time mining starts.
       PROPERTY_SPECIAL_USE_FGS_SUBTYPE justification.
 - [x] **First-launch disclaimer dialog** (`MiningActivity.showDisclaimer`): states
       it's a cryptocurrency CPU miner (heat/power/battery/wear), discloses the
-      **dev fee** (2% verus / 1% sha256d+scrypt+randomx, time-sliced — see
+      **dev fee** (2% verus / 1% randomx+scrypt+sha256d, time-sliced — see
       `src/dev_fee.cpp`), and an own-risk / no-responsibility / no-warranty clause.
       Non-cancelable; I UNDERSTAND accepts, EXIT closes the app. **"Don't show
       again"** (checked by default) persists as `disclaimerOk` in `profiles.json`
       (same mechanism as `lanApi`). Note: `disclaimer_text` needs
       `formatted="false"` — the `%` fee figures trip aapt2's format-arg check.
 - [x] Test on a NON-rooted device — DONE in the field: Note 20 Ultra working,
-      plus non-rooted testers (AGTERM, CupofX) run it with exactly the expected
+      plus non-rooted testers run it with exactly the expected
       background throttling ("N of M CPUs" + uclamp); full speed while
       on-screen, as designed.
 - [x] Per-thread / temp view (poll `threads` + `hwinfo` API commands)
@@ -279,7 +316,9 @@ Takes effect the next time mining starts.
 - [x] **IPv6 pool fix**: pool hosts that resolve to IPv6 were producing an
       unparseable `stratum+tcp://<v6>:port` URL (silent connect-retry loop, UI
       stuck "connecting"). `MinerService` now prefers an IPv4 address, bracketing
-      IPv6 (`[addr]:port`) only when that's all a host offers.
+      IPv6 (`[addr]:port`) only when that's all a host offers. (Superseded in
+      v1.1.1: the URL keeps the host name, for TLS and the label, and the miner
+      gets every resolved address as the pool's `resolve` list.)
 - [x] Release signing keystore — DONE 2026-07-06: `build_apk_termux.sh`
       release-signs when `PRIMO_KEYSTORE` (path to the release `.jks`) +
       `PRIMO_KS_PASS` (+ optional `PRIMO_KS_ALIAS`, default `primolab`) are
@@ -300,8 +339,8 @@ Takes effect the next time mining starts.
 ## Distribution
 
 Play Store bans mining → sideload / mirrors. Canonical downloads are
-https://primolab.dev/dl/ (forge-independent); GitLab first, GitHub when the
-org unflags, self-hosted F-Droid repo later for auto-updates. Full plan:
-/root/primolab-site/DISTRIBUTION.md (untracked). APK signing: release
+https://primolab.dev/dl/ (forge-independent), mirrored on GitLab and GitHub;
+a self-hosted F-Droid repo later for auto-updates. The release runbook is kept
+off-repo. APK signing: release
 keystore is stable across versions — see the checklist item above.
 ```

@@ -1,7 +1,16 @@
 /*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+/*
  * Endian encode/decode helpers shared by the algorithm and stratum layers.
  * Header-only static inlines (file-local in each TU); previously duplicated
  * in sha256_neon.c, scrypt_neon.c, and stratum_standard.cpp.
+ * The helper names and semantics follow the BSD <sys/endian.h> interface,
+ * as in Colin Percival's sysendian.h (BSD 2-clause, see
+ * LICENSES/BSD-2-Clause-scrypt.txt).
  */
 
 #ifndef PRIMO_BYTEORDER_H

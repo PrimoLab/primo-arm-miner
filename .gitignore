@@ -3,6 +3,7 @@
 *.d
 /build/
 /primo-arm-miner
+/primo-arm-miner-testhooks
 /third_party/RandomX/build/
 
 # Android APK build outputs + staged native binary (do not commit binaries)
@@ -14,7 +15,14 @@
 
 # Local development files (not part of the public tree)
 /CLAUDE.md
-/docs/
+# docs/ holds private dev notes on the dev box; only these files are public.
+/docs/*
+!/docs/USAGE.md
+!/docs/BUILDING.md
+!/docs/PERFORMANCE.md
+!/docs/DEV_FEE.md
+!/docs/INTERNALS.md
+!/docs/DISTRIBUTION.md
 /tests/dev/
 /test_*.sh
 /snapshots/
@@ -23,3 +31,17 @@
 /.vscode/
 /Makefile.termux-orig
 /.clang16-wrappers/
+/tests/rx_oracle
+/tests/rwx_deny.so
+/tests/verus_kat
+/tests/cpu_classify
+/tests/dns_parse
+/tests/scan_winners
+/tests/core_policy
+/tests/core_policy_sha.o
+/tests/core_policy_cpuf.o
+/tests/connect_log.so
+/tests/time_jump.so
+/.build-flags
+/third_party/RandomX/.primo-build-compiler
+/tests/variant-*.log

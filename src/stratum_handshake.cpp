@@ -1,12 +1,20 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdbool.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <jansson.h>
 
+#include "dev_fee.h"
 #include "miner.h"
 #include "stratum_internal.h"
 
@@ -16,6 +24,8 @@ enum stratum_wait_status {
     STRATUM_WAIT_RECV_ERROR,
     STRATUM_WAIT_JSON_ERROR,
     STRATUM_WAIT_SEND_ERROR,
+    STRATUM_WAIT_PROTOCOL_ERROR,  /* an interleaved message failed fatally */
+    STRATUM_WAIT_RECONNECT,       /* an interleaved client.reconnect ended the session */
 };
 
 enum stratum_request_id {
@@ -31,20 +41,52 @@ enum stratum_request_id {
 static bool stratum_reply_matches_id(json_t *reply, uint32_t expected_id)
 {
     uint32_t reply_id = 0;
+    json_t *method = json_object_get(reply, "method");
 
+    /* A message with a method is a request or notification from the pool,
+     * whatever its id: a server request reusing id 1-4 is not our reply. */
+    if (method && !json_is_null(method))
+        return false;
     return stratum_parse_rpc_id(json_object_get(reply, "id"), &reply_id) &&
            reply_id == expected_id;
 }
 
-static enum stratum_wait_status stratum_wait_for_response(struct stratum_ctx *sctx, int expected_id,
-    json_t **reply_out, int timeout, bool log_timeout)
+/* Messages the pool interleaves before the awaited reply are handled as in
+ * the session loop, and a FATAL one ends the wait the way it ends the loop
+ * (the caller fails the handshake, the service thread reconnects) — except
+ * while waiting for the subscribe reply: nothing is negotiated yet, so a
+ * message that early can fail validation without anything being wrong with
+ * the session (a job is deferred until the reply, see deferred_notify). */
+/* deferred (subscribe only, else NULL): the MINING-STATE messages that arrive
+ * before the awaited reply (a job, a difficulty or target, an extranonce) are
+ * appended there, in order, instead of being handled -- a job built now would
+ * use the previous session's extranonce, and a difficulty applied now would
+ * reach a job sent before it; the caller handles them, in order, once the
+ * reply has been applied. Control messages (client.reconnect, get_version,
+ * ping, show_message) are handled at once, as before: a pool may wait for
+ * their answer. More than STRATUM_DEFERRED_MAX of them fails the wait. */
+#define STRATUM_DEFERRED_MAX 64
+
+static bool stratum_message_is_mining_state(json_t *val)
 {
+    const char *method = json_string_value(json_object_get(val, "method"));
+    return method && (!strcmp(method, "mining.notify") || !strcmp(method, "mining.set_difficulty") ||
+                      !strcmp(method, "mining.set_target") || !strcmp(method, "mining.set_extranonce"));
+}
+
+static enum stratum_wait_status stratum_wait_for_response(struct stratum_ctx *sctx, int expected_id,
+    json_t **reply_out, int timeout, bool log_timeout, json_t *deferred)
+{
+    bool fatal_ends_wait = expected_id != STRATUM_REQUEST_SUBSCRIBE;
     json_error_t err;
     time_t deadline = 0;
 
     *reply_out = NULL;
+    /* Dev slot: the slice end is a hard deadline for every handshake wait,
+     * including a "no deadline" one (timeout 0). */
+    timeout = devfee_clamp_setup_timeout(sctx->pooln, timeout);
     if (timeout > 0)
-        deadline = time(NULL) + timeout;
+        deadline = stratum_monotonic_seconds() + timeout;
 
     while (1) {
         char *line;
@@ -53,10 +95,10 @@ static enum stratum_wait_status stratum_wait_for_response(struct stratum_ctx *sc
         int receive_timeout = miner_get_pool_timeout(sctx->pooln);
 
         if (deadline > 0) {
-            time_t now = time(NULL);
+            time_t now = stratum_monotonic_seconds();
             if (now >= deadline)
                 return STRATUM_WAIT_TIMEOUT;
-            receive_timeout = (int)difftime(deadline, now);
+            receive_timeout = (int)(deadline - now);
             if (receive_timeout < 1)
                 receive_timeout = 1;
         }
@@ -67,7 +109,7 @@ static enum stratum_wait_status stratum_wait_for_response(struct stratum_ctx *sc
 
         val = JSON_LOADS(line, &err);
         if (!val) {
-            applog(LOG_ERR, "JSON decode failed(%d): %s", err.line, err.text);
+            applog(LOG_ERR, "Handshake reply is not valid JSON at line %d %s", err.line, err.text);
             free(line);
             return STRATUM_WAIT_JSON_ERROR;
         }
@@ -78,23 +120,52 @@ static enum stratum_wait_status stratum_wait_for_response(struct stratum_ctx *sc
             return STRATUM_WAIT_OK;
         }
 
-        stratum_handle_json_message(sctx, val);
+        if (deferred && stratum_message_is_mining_state(val)) {
+            /* json_array_append_new takes the reference, also on failure */
+            if (json_array_size(deferred) >= STRATUM_DEFERRED_MAX ||
+                json_array_append_new(deferred, val) != 0) {
+                if (json_array_size(deferred) >= STRATUM_DEFERRED_MAX)
+                    json_decref(val);
+                applog(LOG_ERR, "Too many pool messages before the subscribe reply");
+                free(line);
+                return STRATUM_WAIT_PROTOCOL_ERROR;
+            }
+            free(line);
+            continue;
+        }
+
+        if (!stratum_handle_json_message(sctx, val) && fatal_ends_wait) {
+            applog(LOG_ERR, "Fatal stratum protocol error during the handshake");
+            json_decref(val);
+            free(line);
+            return STRATUM_WAIT_PROTOCOL_ERROR;
+        }
         json_decref(val);
         free(line);
+        /* A client.reconnect handled just now closed this session: the reply
+         * will not come. Say so, instead of reading the closed socket and
+         * reporting a timeout the pool never caused. */
+        if (__atomic_load_n(&sctx->reconnect_requested, __ATOMIC_ACQUIRE))
+            return STRATUM_WAIT_RECONNECT;
     }
 }
 
 static enum stratum_wait_status stratum_send_request_and_wait(struct stratum_ctx *sctx, char *request,
-    int expected_id, int timeout, useconds_t post_send_delay_us, json_t **reply_out, bool log_timeout)
+    int expected_id, int timeout, useconds_t post_send_delay_us, json_t **reply_out, bool log_timeout,
+    json_t *deferred = NULL)
 {
     *reply_out = NULL;
 
+    /* Dev slot past its slice end: no further handshake step (each one
+     * would get the clamp's 1 s floor and the setup would overrun). */
+    if (devfee_setup_expired(sctx->pooln))
+        return STRATUM_WAIT_TIMEOUT;
     if (!stratum_send_line(sctx, request))
         return STRATUM_WAIT_SEND_ERROR;
     if (post_send_delay_us > 0)
         usleep(post_send_delay_us);
 
-    return stratum_wait_for_response(sctx, expected_id, reply_out, timeout, log_timeout);
+    return stratum_wait_for_response(sctx, expected_id, reply_out, timeout, log_timeout, deferred);
 }
 
 static char *stratum_build_subscribe_request(const struct stratum_ctx *sctx, bool retry)
@@ -169,28 +240,24 @@ static void stratum_log_rpc_error(json_t *err_val)
     if (err_val)
         dump = json_dumps(err_val, JSON_INDENT(3));
     if (!dump)
-        dump = strdup("(unknown reason)");
+        dump = strdup("RPC error detail was not provided");
 
-    applog(LOG_ERR, "JSON-RPC call failed: %s", dump ? dump : "(oom)");
+    applog(LOG_ERR, "Pool RPC call failed: %s", dump ? dump : "(oom)");
     free(dump);
 }
 
 static const char *get_stratum_session_id(json_t *val)
 {
-    json_t *arr_val = json_array_get(val, 0);
-    if (!arr_val || !json_is_array(arr_val))
+    json_t *entries = json_array_get(val, 0);
+    if (!json_is_array(entries))
         return NULL;
-
-    int n = (int)json_array_size(arr_val);
-    for (int i = 0; i < n; i++) {
-        json_t *arr = json_array_get(arr_val, i);
-        if (!arr || !json_is_array(arr))
+    for (size_t i = 0; i < json_array_size(entries); ++i) {
+        json_t *entry = json_array_get(entries, i);
+        if (!json_is_array(entry))
             break;
-        const char *notify = json_string_value(json_array_get(arr, 0));
-        if (!notify)
-            continue;
-        if (!strcasecmp(notify, "mining.notify"))
-            return json_string_value(json_array_get(arr, 1));
+        const char *method = json_string_value(json_array_get(entry, 0));
+        if (method && strcasecmp(method, "mining.notify") == 0)
+            return json_string_value(json_array_get(entry, 1));
     }
     return NULL;
 }
@@ -207,7 +274,7 @@ bool stratum_parse_extranonce(struct stratum_ctx *sctx, json_t *params, int pndx
     bool xn2_valid = false;
 
     if (!xnonce1) {
-        applog(LOG_ERR, "Failed to get extranonce1");
+        applog(LOG_ERR, "Subscription does not provide extranonce1");
         goto out;
     }
     if ((xnonce1_hex_len & 1u) != 0) {
@@ -250,7 +317,7 @@ bool stratum_parse_extranonce(struct stratum_ctx *sctx, json_t *params, int pndx
 
     if (xn2_size == 0) {
         if (!is_verus) {
-            applog(LOG_ERR, "Failed to get extranonce2_size");
+            applog(LOG_ERR, "Standard subscription requires a nonzero extranonce2 size");
             goto out;
         }
 
@@ -268,11 +335,11 @@ bool stratum_parse_extranonce(struct stratum_ctx *sctx, json_t *params, int pndx
             goto out;
         }
     } else if (xn2_size < 2 || xn2_size > 16) {
-        applog(LOG_ERR, "Failed to get valid n2size in parse_extranonce (%d)", xn2_size);
+        applog(LOG_ERR, "Unsupported standard extranonce2 byte count: %d", xn2_size);
         goto out;
     } else if (xn1_size > 12) {
         /* Lower bound removed: empty extranonce1 is valid (Braiins). */
-        applog(LOG_ERR, "Unsupported extranonce size of %d (12 maxi)", xn1_size);
+        applog(LOG_ERR, "Standard extranonce1 exceeds the 12-byte limit; received %d", xn1_size);
         goto out;
     }
 
@@ -300,7 +367,7 @@ static bool stratum_apply_subscribe_reply(struct stratum_ctx *sctx, json_t *repl
 
     sid = get_stratum_session_id(res_val);
     if (opt_debug && sid)
-        applog(LOG_DEBUG, "Stratum session id: %s", sid);
+        applog(LOG_DEBUG, "Selected subscription session: %s", sid);
     stratum_store_session_id(sctx, sid);
 
     return true;
@@ -309,7 +376,13 @@ static bool stratum_apply_subscribe_reply(struct stratum_ctx *sctx, json_t *repl
 bool stratum_subscribe(struct stratum_ctx *sctx)
 {
     json_t *val = NULL;
+    json_t *early = json_array();   /* mining-state messages sent before the reply */
     bool ret = false;
+
+    if (!early) {
+        applog(LOG_ERR, "Cannot allocate the subscribe message queue");
+        return false;
+    }
     int attempt;
 
     for (attempt = 0; attempt < 2 && !ret; attempt++) {
@@ -321,13 +394,13 @@ bool stratum_subscribe(struct stratum_ctx *sctx)
             goto out;
 
         wait_status = stratum_send_request_and_wait(sctx, request, STRATUM_REQUEST_SUBSCRIBE, 30,
-                                                    50000, &val, true);
+                                                    50000, &val, true, early);
         free(request);
         if (wait_status == STRATUM_WAIT_SEND_ERROR)
             goto out;
 
         if (wait_status == STRATUM_WAIT_TIMEOUT) {
-            applog(LOG_ERR, "stratum_subscribe timed out");
+            applog(LOG_ERR, "Pool subscription reply did not arrive before its deadline");
             goto out;
         }
         if (wait_status != STRATUM_WAIT_OK)
@@ -349,6 +422,18 @@ bool stratum_subscribe(struct stratum_ctx *sctx)
 out:
     if (val)
         json_decref(val);
+    /* Messages pushed before the subscribe reply, in their order, now that
+     * this session's extranonce is known (handled as in the session loop: a
+     * fatal one fails the setup). */
+    if (early) {
+        for (size_t i = 0; ret && i < json_array_size(early); i++) {
+            if (!stratum_handle_json_message(sctx, json_array_get(early, i))) {
+                applog(LOG_ERR, "Fatal stratum protocol error during the handshake");
+                ret = false;
+            }
+        }
+        json_decref(early);
+    }
 
     return ret;
 }
@@ -356,13 +441,19 @@ out:
 static bool stratum_apply_authorize_reply(struct stratum_ctx *sctx, json_t *reply, const char *user)
 {
     json_t *err_val;
+    json_t *result = NULL;
 
-    if (stratum_reply_has_rpc_error(reply, false, NULL, &err_val)) {
+    /* Only a JSON true authorizes: 0, "", [] and {} used to count. */
+    if (stratum_reply_has_rpc_error(reply, false, &result, &err_val) || !json_is_true(result)) {
         if (err_val && json_is_array(err_val)) {
+            /* Pool text on ONE log line, control bytes replaced: a newline
+             * in it could otherwise forge a status line (the APK reads them). */
             const char *reason = json_string_value(json_array_get(err_val, 1));
-            applog(LOG_ERR, "Stratum authentication failed (%s)", reason);
+            char shown[256];
+            applog(LOG_ERR, "Pool denied authentication with reason: %s",
+                   reason ? stratum_printable(reason, shown, sizeof(shown)) : "(none)");
         } else {
-            applog(LOG_ERR, "Stratum authentication failed");
+            applog(LOG_ERR, "Pool denied authentication without an error array");
         }
         stratum_set_authenticated(sctx, false);
         return false;
@@ -373,7 +464,8 @@ static bool stratum_apply_authorize_reply(struct stratum_ctx *sctx, json_t *repl
     return true;
 }
 
-static void stratum_try_extranonce_subscribe(struct stratum_ctx *sctx)
+/* Best effort: only a fatal interleaved message (false) fails the caller. */
+static bool stratum_try_extranonce_subscribe(struct stratum_ctx *sctx)
 {
     json_t *extra = NULL;
     json_t *res_val;
@@ -381,7 +473,7 @@ static void stratum_try_extranonce_subscribe(struct stratum_ctx *sctx)
     enum stratum_wait_status wait_status;
 
     if (!request)
-        return;
+        return true;
 
     wait_status = stratum_send_request_and_wait(sctx, request, STRATUM_REQUEST_EXTRANONCE_SUBSCRIBE, 2,
                                                 0, &extra, false);
@@ -390,20 +482,23 @@ static void stratum_try_extranonce_subscribe(struct stratum_ctx *sctx)
     if (wait_status == STRATUM_WAIT_SEND_ERROR) {
         if (opt_debug)
             applog(LOG_DEBUG, "Failed to send extranonce subscribe, continuing...");
-        return;
+        return true;
     }
     if (wait_status == STRATUM_WAIT_TIMEOUT) {
         if (opt_debug)
             applog(LOG_DEBUG, "stratum extranonce subscribe timed out, continuing...");
-        return;
+        return true;
     }
+    if (wait_status == STRATUM_WAIT_PROTOCOL_ERROR)
+        return false;
     if (wait_status != STRATUM_WAIT_OK)
-        return;
+        return true;
 
     res_val = json_object_get(extra, "result");
     if (opt_debug && (!res_val || json_is_false(res_val)))
-        applog(LOG_DEBUG, "extranonce subscribe not supported");
+        applog(LOG_DEBUG, "Pool did not accept optional extranonce subscription");
     json_decref(extra);
+    return true;
 }
 
 bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *pass)
@@ -413,11 +508,17 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
     bool ret = false;
     enum stratum_wait_status wait_status;
 
-    request = stratum_build_authorize_request(user, pass);
+    /* --help documents "x" as the default password, and the Monero login
+     * and the dev fee already send it; an unset one went out empty. */
+    request = stratum_build_authorize_request(user, pass && pass[0] ? pass : "x");
     if (!request)
         goto out;
 
-    wait_status = stratum_send_request_and_wait(sctx, request, STRATUM_REQUEST_AUTHORIZE, 0, 0, &val,
+    /* 30 s, like the subscribe and login replies. It was 0 ("no deadline",
+     * from ccminer), leaving only each read's network timeout (300 s by
+     * default): a pool that took the connection and the subscribe but never
+     * answered authorize held the session for 5 minutes before failover. */
+    wait_status = stratum_send_request_and_wait(sctx, request, STRATUM_REQUEST_AUTHORIZE, 30, 0, &val,
                                                 true);
     free(request);
 
@@ -430,9 +531,8 @@ bool stratum_authorize(struct stratum_ctx *sctx, const char *user, const char *p
 
     if (!stratum_apply_authorize_reply(sctx, val, user))
         goto out;
-    ret = true;
 
-    stratum_try_extranonce_subscribe(sctx);
+    ret = stratum_try_extranonce_subscribe(sctx);
 
 out:
     if (val)
@@ -478,6 +578,7 @@ bool xmr_stratum_login(struct stratum_ctx *sctx, const char *user, const char *p
     if (!request)
         return false;
 
+    sctx->xmr_awaiting_login = 1;
     wait_status = stratum_send_request_and_wait(sctx, request, STRATUM_REQUEST_LOGIN, 30, 0,
                                                 &val, true);
     free(request);
@@ -530,16 +631,32 @@ bool xmr_stratum_login(struct stratum_ctx *sctx, const char *user, const char *p
                        opt_nicehash ? " (forced by --nicehash)" : "");
         }
 
-        /* First job rides on the login reply. NOTE: this triggers the initial
+        /* First job rides on the login reply; failing that, apply one the
+         * pool pushed before the reply (held by xmr_stratum_handle_job_notify
+         * until now, when nonce ownership is known). The reply's job wins:
+         * it is the newer of the two. NOTE: this triggers the initial
          * RandomX dataset build (~14 s on 8 cores) before work is published. */
-        if (json_is_object(job) && !xmr_stratum_handle_job(sctx, job)) {
-            applog(LOG_ERR, "RandomX login: could not apply initial job");
-            goto out;
+        sctx->xmr_awaiting_login = 0;
+        if (json_is_object(job)) {
+            if (!xmr_stratum_handle_job(sctx, job)) {
+                applog(LOG_ERR, "RandomX login: could not apply initial job");
+                goto out;
+            }
+        } else if (sctx->xmr_prelogin_job) {
+            /* Validated when it was held (xmr_stratum_handle_job_notify),
+             * so this cannot fail on its content; not fatal either way. */
+            if (!xmr_stratum_handle_job(sctx, sctx->xmr_prelogin_job))
+                applog(LOG_WARNING, "RandomX login: could not apply the job sent before the login reply");
         }
     }
     ret = true;
 
 out:
+    sctx->xmr_awaiting_login = 0;
+    if (sctx->xmr_prelogin_job) {
+        json_decref(sctx->xmr_prelogin_job);
+        sctx->xmr_prelogin_job = NULL;
+    }
     if (val)
         json_decref(val);
 

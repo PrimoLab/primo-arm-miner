@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,70 +102,62 @@ static bool verus_validate_nonce_layout(const struct stratum_ctx *sctx)
     return true;
 }
 
-static double target_to_diff_equi(uint32_t *target)
+/* Share difficulty of a 256-bit target (work->target layout: little-endian
+ * words, word 7 most significant), in the ccminer / Bitcoin stratum
+ * convention Verus pools use: difficulty 1 is 0xffff0000 in target bytes
+ * 27-30, i.e. 0xffff0000 * 2^216. Computed from all 32 bytes — the old
+ * target_to_diff_equi read only bytes 27-30, which kept a single significant
+ * byte above difficulty ~1.7e7. A double holds the target to 53 bits, far
+ * more than any share difficulty needs. */
+static double verus_target_diff(const uint32_t *target)
 {
-    unsigned char *tgt = (unsigned char *)target;
-    uint64_t m =
-        (uint64_t)tgt[30] << 24 |
-        (uint64_t)tgt[29] << 16 |
-        (uint64_t)tgt[28] << 8 |
-        (uint64_t)tgt[27] << 0;
+    double value = 0.0;
 
-    if (!m)
-        return 0.;
-    else
-        return (double)0xffff0000UL / m;
+    for (int i = 7; i >= 0; i--)
+        value = value * 4294967296.0 + (double)target[i];
+    if (value <= 0.0)
+        return 0.0;
+    return ldexp(4294901760.0, 216) / value;
 }
 
 static void verus_store_target_payload(uint8_t *target_bytes, int word_index, uint64_t value)
 {
-    size_t offset = (size_t)word_index * sizeof(uint32_t);
-
-    if (offset >= 32)
-        return;
-
-    for (size_t byte_index = 0; byte_index < sizeof(value) && offset + byte_index < 32; byte_index++) {
-        target_bytes[offset + byte_index] = (uint8_t)(value >> (byte_index * 8));
-    }
+    for (int i = 0; i < 8 && word_index * 4 + i < 32; ++i)
+        target_bytes[word_index * 4 + i] = (uint8_t)(value >> (8 * i));
 }
 
 void diff_to_target_verus(uint32_t *target, double diff)
 {
-    uint8_t *target_bytes = (uint8_t *)target;
-    uint64_t m;
-    int k;
-
     if (!target)
         return;
-
     if (diff <= 0.0) {
         memset(target, 0xff, 32);
         return;
     }
-
-    for (k = 6; k > 0 && diff > 1.0; k--)
-        diff /= 4294967296.0;
-    /* Clamp in double space before the uint64_t cast — an out-of-range
-     * double-to-unsigned cast is UB (see diff_to_target in stratum.cpp). */
-    double m_value = 4294901760.0 / diff;
-    if (m_value >= 18446744073709551616.0 /* 2^64 */)
-        m = UINT64_MAX;
-    else
-        m = (uint64_t)m_value;
-    if (m == 0 && k == 6)
-        memset(target, 0xff, 32);
-    else {
-        memset(target, 0, 32);
-        verus_store_target_payload(target_bytes, k + 1, m >> 8);
-        for (k = 0; k < 28 && target_bytes[k] == 0; k++)
-            target_bytes[k] = 0xff;
+    int exponent = 0;
+    double scale = 1.0;
+    while (exponent < 6 && diff > scale) {
+        scale *= 4294967296.0;
+        ++exponent;
     }
+    double quotient = (4294901760.0 * scale) / diff;
+    uint64_t value = quotient >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)quotient;
+    uint64_t shifted = value >> 8;
+    if (exponent == 0 && (value == 0 || shifted > UINT32_MAX)) {
+        memset(target, 0xff, 32);
+        return;
+    }
+    memset(target, 0, 32);
+    uint8_t *bytes = (uint8_t *)target;
+    verus_store_target_payload(bytes, 7 - exponent, shifted);
+    for (int i = 0; i < 28 && bytes[i] == 0; ++i)
+        bytes[i] = 0xff;
 }
 
 bool verus_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
 {
     uint8_t target_bin[32];
-    uint8_t target_be[32];
+    uint32_t pool_target[8];
     double diff;
 
     const char *target_hex = json_string_value(json_array_get(params, 0));
@@ -167,26 +166,21 @@ bool verus_stratum_set_target(struct stratum_ctx *sctx, json_t *params)
 
     if (!hex2bin(target_bin, target_hex, 32))
         return false;
-    /* Verus pool targets fit in 3 significant bytes at current difficulty
-     * ranges. Copy pool target bytes MSB-first until 3 non-zero bytes are
-     * collected; remaining bytes stay 0xff (minimum difficulty contribution
-     * from those positions). If difficulty ever grows to require a 4th
-     * significant byte this loop must be extended. */
-    memset(target_be, 0xff, 32);
-    int filled = 0;
-    for (int i = 0; i < 32; i++) {
-        if (filled == 3)
-            break;
-        target_be[31 - i] = target_bin[i];
-        if (target_bin[i])
-            filled++;
-    }
 
-    diff = target_to_diff_equi((uint32_t *)&target_be);
+    /* Scan against the pool's own 32 bytes, all of them, in work->target
+     * order (byte-reversed hex), and derive the difficulty from the same
+     * bytes. Both used to come from a copy cut to 3 significant bytes and a
+     * difficulty read from bytes 27-30 only; the target rebuilt from that
+     * scanned up to ~19% easier than the pool's above difficulty ~1.7e7 —
+     * a band of shares the pool rejects. */
+    for (int i = 0; i < 32; i++)
+        ((uint8_t *)pool_target)[31 - i] = target_bin[i];
+
+    diff = verus_target_diff(pool_target);
     if (diff <= 0.0)
         return false;
 
-    stratum_store_next_diff(sctx, diff);
+    stratum_store_next_target(sctx, diff, pool_target);
     return true;
 }
 
@@ -375,9 +369,14 @@ static void build_verus_work(const struct stratum_ctx *sctx, struct work *new_wo
         memcpy(solution, sctx->job.solution, VERUS_WORK_SOLUTION_SIZE);
     memcpy(&new_work->data[26], sctx->job.nbits, 4);
     memcpy(&new_work->data[27], sctx->xnonce1, sctx->xnonce1_size);
+    /* <= 12, enforced by verus_validate_nonce_layout in the apply step. */
+    new_work->verus_xnonce1_len = (uint8_t)sctx->xnonce1_size;
     new_work->data[35] = 0x80;
 
-    diff_to_target_verus(new_work->target, sctx->job.diff);
+    if (sctx->job.target_set)
+        memcpy(new_work->target, sctx->job.target, sizeof(new_work->target));
+    else
+        diff_to_target_verus(new_work->target, sctx->job.diff);   /* set_difficulty pools */
     new_work->targetdiff = sctx->job.diff;
 }
 
@@ -386,7 +385,7 @@ bool verus_stratum_notify(struct stratum_ctx *sctx, json_t *params)
     struct verus_notify_view msg;
 
     if (!parse_verus_notify(params, &msg)) {
-        applog(LOG_ERR, "Stratum notify: invalid parameters");
+        applog(LOG_ERR, "Verus notify parameters are malformed");
         return false;
     }
 
@@ -401,146 +400,93 @@ static void free_verus_submit_view(struct verus_submit_view *msg)
     msg->solhex = NULL;
 }
 
-static bool build_verus_submit_view(struct stratum_ctx *sctx, struct work *work,
-    struct verus_submit_view *msg)
+static bool build_verus_submit_view(struct work *work, struct verus_submit_view *msg)
 {
-    unsigned char *nonce;
-    size_t nonce_len;
-    char *solhex_restore;
-    const uint8_t *work_extra;
-    const uint8_t *work_solution;
-
     memset(msg, 0, sizeof(*msg));
-    if (!verus_validate_nonce_layout(sctx))
+    work->data[EQNONCE_OFFSET] = work->nonces[work->submit_nonce_id];
+    uint8_t *extra = miner_work_extra(work);
+    const uint8_t *tail = miner_work_verus_nonce_tail_const(work, work->submit_nonce_id);
+    if (extra && tail)
+        memcpy(extra + VERUS_SOLUTION_NONCE_OFFSET, tail, VERUS_NONCE_TAIL_BYTES);
+    if (!extra || work->verus_xnonce1_len > 12)
         return false;
-
-    nonce = (unsigned char *)(&work->data[27]);
-    nonce_len = VERUS_NONCE_FIELD_BYTES - sctx->xnonce1_size;
-    msg->noncestr = bin2hex(&nonce[sctx->xnonce1_size], nonce_len);
-
-    msg->solhex = (char *)calloc(1, 1344 * 2 + 64);
-    if (!msg->solhex || !msg->noncestr) {
-        applog(LOG_ERR, "unable to alloc share memory");
+    const uint8_t *nonce = (const uint8_t *)&work->data[27];
+    msg->noncestr = bin2hex(nonce + work->verus_xnonce1_len,
+                          VERUS_NONCE_FIELD_BYTES - work->verus_xnonce1_len);
+    msg->solhex = bin2hex(extra, VERUS_SUBMIT_SOLUTION_SIZE);
+    if (!msg->noncestr || !msg->solhex) {
+        applog(LOG_ERR, "Cannot allocate nonce or solution text for submission");
         free_verus_submit_view(msg);
         return false;
     }
-    work_extra = miner_work_extra_const(work);
-    work_solution = miner_work_solution_const(work);
-    if (!work_extra || !work_solution) {
-        applog(LOG_ERR, "Verus submit missing work payload");
-        free_verus_submit_view(msg);
-        return false;
-    }
-    // Verus pools expect the CompactSize prefix plus the 1344-byte solution.
-    cbin2hex(msg->solhex, (const char *)work_extra, VERUS_SUBMIT_SOLUTION_SIZE);
-
-    solhex_restore = (char *)calloc(129, 1);
-    if (!solhex_restore) {
-        applog(LOG_ERR, "unable to alloc solution restore buffer");
-        free_verus_submit_view(msg);
-        return false;
-    }
-    cbin2hex(solhex_restore,
-             (const char *)&work_solution[VERUS_RESTORED_SOLUTION_OFFSET],
+    const uint8_t *solution = miner_work_solution_const(work);
+    cbin2hex(msg->solhex + 2 * (3 + VERUS_RESTORED_SOLUTION_OFFSET),
+             (const char *)solution + VERUS_RESTORED_SOLUTION_OFFSET,
              VERUS_RESTORED_SOLUTION_BYTES);
-    memcpy(&msg->solhex[6 + 16],
-           solhex_restore,
-           VERUS_RESTORED_SOLUTION_BYTES * 2);
-    free(solhex_restore);
-
-    snprintf(msg->timehex, sizeof(msg->timehex), "%08x", stratum_bswap32(work->data[25]));
+    /* The slice encoder's terminator sits inside the complete solution. */
+    size_t following = 3 + VERUS_RESTORED_SOLUTION_OFFSET + VERUS_RESTORED_SOLUTION_BYTES;
+    cbin2hex(msg->solhex + 2 * following, (const char *)extra + following,
+             VERUS_SUBMIT_SOLUTION_SIZE - following);
+    cbin2hex(msg->timehex, (const char *)&work->data[25], 4);
     return true;
 }
 
 bool verus_stratum_submit(struct pool_infos *pool, struct work *work)
 {
-    char *request = NULL;
-    struct verus_submit_view msg;
-    uint32_t submit_id;
+    struct verus_submit_view fields;
+    if (!build_verus_submit_view(work, &fields))
+        return false;
+    static const bool verify = []() {
+        const char *setting = getenv("PRIMO_VERUS_SUBMIT_VERIFY");
+        return setting && setting[0] == '1';
+    }();
+    if (verify) {
+        const uint8_t *solution = miner_work_solution_const(work);
+        const uint8_t *extra = miner_work_extra_const(work);
+        const uint8_t *saved_hash = miner_work_verus_full_hash_const(work, work->submit_nonce_id);
+        char nonce_text[2 * VERUS_NONCE_FIELD_BYTES + 1];
+        char tail_text[2 * VERUS_NONCE_TAIL_BYTES + 1] = {};
+        char restored_text[33] = {};
+        char full_hash_text[65] = {};
+        char rehash_text[65] = {};
+        bool selfconsistent = true;
+
+        cbin2hex(nonce_text, (const char *)&work->data[27], VERUS_NONCE_FIELD_BYTES);
+        if (extra)
+            cbin2hex(tail_text, (const char *)extra + VERUS_SOLUTION_NONCE_OFFSET,
+                     VERUS_NONCE_TAIL_BYTES);
+        if (solution)
+            cbin2hex(restored_text, (const char *)solution + VERUS_RESTORED_SOLUTION_OFFSET, 16);
+        if (saved_hash)
+            cbin2hex(full_hash_text, (const char *)saved_hash, 32);
+        if (saved_hash && extra) {
+            uint32_t computed[8] = {};
+            selfconsistent = verus_verify_submitted_payload(work->data, extra, saved_hash, computed);
+            cbin2hex(rehash_text, (const char *)computed, sizeof(computed));
+        }
+        applog(LOG_INFO, "SUBMITDBG thr=%d id=%u diff=%.3f job=%s ver=%u mm=%u xn1=%u ntime=%s noncefield=%s tail=%s w32=%08x selfconsistent=%d restored=%s fullhash=%s rehash=%s",
+               (int)work->thread_id, (unsigned)work->submit_nonce_id,
+               work->sharediff[work->submit_nonce_id], work->job_id,
+               solution ? (unsigned)solution[0] : 0u,
+               solution ? (unsigned)solution[5] : 0u, (unsigned)work->verus_xnonce1_len,
+               fields.timehex, nonce_text, tail_text, work->data[32], (int)selfconsistent,
+               restored_text, full_hash_text, rehash_text);
+        if (!selfconsistent)
+            applog(LOG_ERR, "SUBMITDBG PAYLOAD DIVERGES from validated hash (job %s thr %d)",
+                   work->job_id, (int)work->thread_id);
+    }
     struct stratum_ctx *sctx = &pool->stratum;
-    bool ret;
-
-    work->data[EQNONCE_OFFSET] = work->nonces[work->submit_nonce_id];
-
-    /* Restore THIS nonce's 15-byte solution tail. scanhash_verus writes the
-     * winning tail into work->extra once per winner, so when an x2 pair yields
-     * two winners only the second survives there. The header nonce word is
-     * constant within a scanhash call by design (the per-hash counter rides in
-     * the solution tail, not the header), so without this both submits would
-     * serialize a byte-identical payload: one accepted, one rejected as a
-     * duplicate, and the first winner never submitted at all. Only reachable
-     * at test-pool difficulties, but it is one memcpy to be correct. */
-    {
-        uint8_t *extra = miner_work_extra(work);
-        const uint8_t *tail = miner_work_verus_nonce_tail_const(work, work->submit_nonce_id);
-        if (extra && tail)
-            memcpy(extra + VERUS_SOLUTION_NONCE_OFFSET, tail, VERUS_NONCE_TAIL_BYTES);
-    }
-
-    if (!build_verus_submit_view(sctx, work, &msg))
-        return false;
-
-    /* PRIMO_VERUS_SUBMIT_VERIFY=1: dump exactly what goes on the wire next to
-     * the hash try_record_share validated. ~0.26% of accepted-locally shares
-     * come back "low difficulty share of ~1e-4", meaning the pool recomputes a
-     * completely different hash from this payload - so the defect is in the
-     * mapping from hashed state to submitted fields, and this is the log that
-     * identifies WHICH field. Diagnostic only; off by default. */
-    {
-        static int verify_on = -1;
-        if (verify_on < 0) {
-            const char *e = getenv("PRIMO_VERUS_SUBMIT_VERIFY");
-            verify_on = (e && e[0] == '1') ? 1 : 0;
-        }
-        if (verify_on) {
-            const uint8_t *fh = miner_work_verus_full_hash_const(work, work->submit_nonce_id);
-            const uint8_t *ex = miner_work_extra_const(work);
-            const uint8_t *sol = miner_work_solution_const(work);
-            char noncefield[65] = {0}, tail[31] = {0}, hash[65] = {0}, restored[33] = {0};
-            cbin2hex(noncefield, (const char *)&work->data[27], 32);
-            if (ex) cbin2hex(tail, (const char *)(ex + VERUS_SOLUTION_NONCE_OFFSET),
-                             VERUS_NONCE_TAIL_BYTES);
-            if (fh) cbin2hex(hash, (const char *)fh, 32);
-            /* The 64 bytes build_verus_submit_view splices back into the wire
-             * solution from work->solution. It is the ONLY region where the
-             * submitted bytes differ from the hashed ones by design, so the
-             * self-consistency check above cannot cover it. Log its head. */
-            if (sol) cbin2hex(restored, (const char *)(sol + VERUS_RESTORED_SOLUTION_OFFSET), 16);
-            /* Recompute from the exact submitted bytes and compare. */
-            uint32_t recomputed[8] = { 0 };
-            bool selfconsistent = true;
-            char rehash[65] = {0};
-            if (fh && ex) {
-                selfconsistent = verus_verify_submitted_payload(work->data, ex, fh, recomputed);
-                cbin2hex(rehash, (const char *)recomputed, 32);
-            }
-            applog(LOG_INFO,
-                   "SUBMITDBG thr=%d id=%u diff=%.3f job=%s ver=%u mm=%u xn1=%u "
-                   "ntime=%s noncefield=%s tail=%s w32=%08x selfconsistent=%d "
-                   "restored=%s fullhash=%s rehash=%s",
-                   (int)work->thread_id, (unsigned)work->submit_nonce_id,
-                   work->sharediff[work->submit_nonce_id], work->job_id,
-                   sol ? (unsigned)sol[0] : 0u, sol ? (unsigned)sol[5] : 0u,
-                   (unsigned)sctx->xnonce1_size, msg.timehex, noncefield, tail,
-                   work->data[32], selfconsistent ? 1 : 0, restored, hash, rehash);
-            if (!selfconsistent)
-                applog(LOG_ERR, "SUBMITDBG PAYLOAD DIVERGES from validated hash (job %s thr %d)",
-                       work->job_id, (int)work->thread_id);
-        }
-    }
-
-    submit_id = stratum_submit_id_next(sctx);
-    request = stratum_build_submit_request_line(submit_id, pool->user, work->job_id,
-                                                msg.timehex, msg.noncestr, msg.solhex);
+    uint32_t id = stratum_submit_id_next(sctx);
+    char *request = stratum_build_submit_request_line(id, pool->user, work->job_id,
+        fields.timehex, fields.noncestr, fields.solhex);
     if (!request) {
-        applog(LOG_ERR, "Failed to build Verus submit request");
-        free_verus_submit_view(&msg);
+        applog(LOG_ERR, "Cannot serialize the Verus submission");
+        free_verus_submit_view(&fields);
         return false;
     }
-
-    ret = stratum_send_submit(sctx, request, submit_id, work->sharediff[work->submit_nonce_id],
-                              work->thread_id, __func__);
+    bool sent = stratum_send_submit(sctx, request, id, work->sharediff[work->submit_nonce_id],
+        work->thread_id, work->restart_generation, __func__);
     free(request);
-    free_verus_submit_view(&msg);
-    return ret;
+    free_verus_submit_view(&fields);
+    return sent;
 }

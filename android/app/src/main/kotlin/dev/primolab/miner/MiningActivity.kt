@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 package dev.primolab.miner
 
 import android.app.Activity
@@ -33,9 +39,15 @@ class MiningActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val REQ_NOTIF = 1
+    private val STATE_MAX_KHS = "mining.maxKhs"
+    private val STATE_MAX_RUN = "mining.maxKhsRun"
     private var mining = false
     private var maxKhs = 0.0
     private var startTapTime = 0L
+    /** Why the last Start was refused by a power rule; shown by the idle
+     *  render until the next Start (the 2 s poll would overwrite a plain
+     *  status line at once). */
+    private var refusedNote: String? = null
 
     private lateinit var hashrate: TextView
     private lateinit var algo: TextView
@@ -71,23 +83,49 @@ class MiningActivity : Activity() {
         if (status.text.toString() == "MINING") setStatus("MINING", accent)
     }
 
+    /** One poll at a time: four blocking queries can outlast the 2 s tick
+     *  (an unresponsive API), and overlapping polls rendered out of order. */
+    private val pollInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Bumped on every Start and Stop: a poll that began before one of them
+     *  answers for the previous run and must not paint over the new one. */
+    @Volatile private var runEpoch = 0
+
     private val poller = object : Runnable {
         override fun run() {
-            thread {
-                val s = ApiClient.summary()
-                val t = ApiClient.threads()
-                val hw = ApiClient.hwinfo()
-                // "pool" tells us the LIVE pool — matters with failover, where
-                // the miner may have switched away from the primary.
-                val p = ApiClient.query("pool")
-                runOnUiThread { render(s, t, hw, p) }
+            if (pollInFlight.compareAndSet(false, true)) {
+                val epoch = runEpoch
+                thread {
+                    try {
+                        val s = ApiClient.summary()
+                        val t = ApiClient.threads()
+                        val hw = ApiClient.hwinfo()
+                        // "pool" tells us the LIVE pool — matters with failover, where
+                        // the miner may have switched away from the primary.
+                        val p = ApiClient.query("pool")
+                        runOnUiThread { if (epoch == runEpoch) render(s, t, hw, p) }
+                    } finally {
+                        pollInFlight.set(false)
+                    }
+                }
             }
             handler.postDelayed(this, 2000)
         }
     }
 
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        // The peak of THIS run survives a rotation (the run goes on).
+        out.putDouble(STATE_MAX_KHS, maxKhs)
+        out.putInt(STATE_MAX_RUN, MinerLog.currentGeneration())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.let {
+            if (it.getInt(STATE_MAX_RUN, -1) == MinerLog.currentGeneration())
+                maxKhs = it.getDouble(STATE_MAX_KHS, 0.0)
+        }
         setContentView(R.layout.activity_mining)
         hashrate = findViewById(R.id.hashrateText)
         algo = findViewById(R.id.algoText)
@@ -137,7 +175,10 @@ class MiningActivity : Activity() {
             .setView(scroll)
             .setCancelable(false)
             .setPositiveButton(getString(R.string.disclaimer_accept)) { d, _ ->
-                if (dontShow.isChecked) ProfileStore.setDisclaimerAccepted(this)
+                if (dontShow.isChecked) {
+                    // Storage full: the dialog just comes back next time.
+                    try { ProfileStore.setDisclaimerAccepted(this) } catch (_: java.io.IOException) {}
+                }
                 d.dismiss()
             }
             .setNegativeButton(getString(R.string.disclaimer_exit)) { _, _ ->
@@ -194,6 +235,13 @@ class MiningActivity : Activity() {
             setStatus("NO CONFIG — TAP THE COG", WARN)
             return
         }
+        // Same rule the service enforces; asked here so a refused start never
+        // shows "STARTING…" or the battery-optimisation dialog first.
+        refusedNote = ProfileStore.powerRules(this).stopReason(PowerRules.battery(this))
+        refusedNote?.let {
+            setStatus("NOT STARTED: ${it.uppercase()}", WARN)
+            return
+        }
         // Android 13+ (targetSdk 33): the manifest POST_NOTIFICATIONS entry
         // alone doesn't prompt — without the runtime grant the foreground
         // "Mining…" notification is silently invisible. Ask BEFORE the service
@@ -224,21 +272,34 @@ class MiningActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
         else startService(intent)
         mining = true
+        runEpoch++
         maxKhs = 0.0
         startTapTime = System.currentTimeMillis()
         setPill(true)
-        // Focused, on-screen app = top-app = all cores + uclamp boost (no root).
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        keepScreenOn(true)
     }
 
     private fun stopMining() {
         stopService(Intent(this, MinerService::class.java))
+        runEpoch++
         mining = false
         setPill(false)
         setStatus(getString(R.string.status_idle), DIM)
         threadWrap.removeAllViews()
         threadWrap.visibility = View.GONE
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        keepScreenOn(false)
+    }
+
+    /** Focused, on-screen app = top-app = all cores + uclamp boost (no root).
+     *  The flag belongs to the window, so a recreated activity (rotation, or
+     *  Back then reopen while the service keeps mining) starts without it:
+     *  render() re-asserts it on every poll that finds the service running. */
+    private fun keepScreenOn(on: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        // Only on a change: every set/clear relayouts the window, and render()
+        // runs every 2 s.
+        if (((window.attributes.flags and flag) != 0) == on) return
+        if (on) window.addFlags(flag) else window.clearFlags(flag)
     }
 
     private fun setPill(active: Boolean) {
@@ -262,7 +323,7 @@ class MiningActivity : Activity() {
         if (!MinerService.running) {
             mining = false
             setPill(false)
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            keepScreenOn(false)
             hashrate.text = "0.00 MH/s"
             // Show the configured algo/pool so the hero isn't blank while idle.
             val cfgAlgo = ProfileStore.activeAlgo(this)
@@ -271,13 +332,15 @@ class MiningActivity : Activity() {
             pool.text = ProfileStore.profile(this, cfgAlgo).pools.first()
                 .url.substringAfter("://").ifBlank { "—" }
             val note = MinerService.exitNote
-            if (note != null) setStatus("STOPPED: ${note.uppercase()}", DANGER)
+            val refused = refusedNote
+            if (refused != null) setStatus("NOT STARTED: ${refused.uppercase()}", WARN)
+            else if (note != null) setStatus("STOPPED: ${note.uppercase()}", DANGER)
             else setStatus(getString(R.string.status_idle), DIM)
             threadWrap.removeAllViews()
             threadWrap.visibility = View.GONE
             return
         }
-        mining = true; setPill(true)
+        mining = true; setPill(true); keepScreenOn(true)
         if (s == null) {
             hashrate.text = "0.00 MH/s"
             val cfgAlgo = ProfileStore.activeAlgo(this)
@@ -285,13 +348,13 @@ class MiningActivity : Activity() {
             algo.text = cfgAlgo.uppercase()
             pool.text = ProfileStore.profile(this, cfgAlgo).pools.first()
                 .url.substringAfter("://").ifBlank { "—" }
-            setStatus("CONNECTING…", WARN)
+            setConnecting()
             return
         }
 
         val khs = s["KHS"]?.toDoubleOrNull() ?: 0.0
         if (khs > maxKhs) maxKhs = khs
-        hashrate.text = fmtRate(khs)
+        hashrate.text = ApiClient.formatRate(khs)
         applyAccent(s["ALGO"])
         algo.text = s["ALGO"]?.uppercase() ?: "—"
         // Live pool from the API (name = hostname written by ProfileStore);
@@ -300,17 +363,28 @@ class MiningActivity : Activity() {
             ?: livePool?.get("URL")?.substringAfter("://")?.ifBlank { null }
             ?: ProfileStore.profile(this, ProfileStore.activeAlgo(this)).pools.first()
                 .url.substringAfter("://").ifBlank { "—" }
-        if (khs > 0.0) setStatus("MINING", accent) else setStatus("CONNECTING…", WARN)
+        // A logged pool failure wins over a non-zero rate: KHS lags, and the
+        // threads keep hashing the last job while the session is down.
+        if (khs > 0.0 && MinerLog.currentProblem() == null) setStatus("MINING", accent) else setConnecting()
 
         setVal(R.id.valAccepted, s["ACC"] ?: "0")
         val rej = s["REJ"]?.toIntOrNull() ?: 0
         setValColored(R.id.valRejected, (s["REJ"] ?: "0"), if (rej > 0) DANGER else TEXT)
         setVal(R.id.valDiff, fmtDiff(s["DIFF"]))
         setVal(R.id.valUptime, fmtUptime(s["UPTIME"]?.toDoubleOrNull() ?: 0.0))
-        setVal(R.id.valMaxhash, fmtRate(maxKhs))
+        setVal(R.id.valMaxhash, ApiClient.formatRate(maxKhs))
         renderTemp(hw?.get("CPUTEMP")?.toIntOrNull() ?: 0)
 
         renderThreads(t)
+    }
+
+    /** Not mining yet, or not any more: plain "connecting", or the miner's own
+     *  reason once it has logged a pool failure (MinerLog) — it keeps retrying
+     *  on its own, so this is a warning, not a stop. */
+    private fun setConnecting() {
+        val problem = MinerLog.currentProblem()
+        if (problem == null) setStatus("CONNECTING…", WARN)
+        else setStatus("RETRYING: ${problem.uppercase()}", WARN)
     }
 
     /** Status pill: set label + tint both the text and the leading dot. */
@@ -460,14 +534,6 @@ class MiningActivity : Activity() {
 
     private fun setValColored(id: Int, v: String, color: Int) {
         findViewById<TextView>(id).apply { text = v; setTextColor(color) }
-    }
-
-    // API hashrates are in kH/s. RandomX runs at hundreds of H/s (kHS < 1),
-    // so show raw H/s below 1 kH/s instead of "0.70 kH/s".
-    private fun fmtRate(khs: Double): String = when {
-        khs >= 1000 -> "%.2f MH/s".format(khs / 1000.0)
-        khs >= 1.0  -> "%.2f kH/s".format(khs)
-        else        -> "%.0f H/s".format(khs * 1000.0)
     }
 
     private fun fmtDiff(d: String?): String {

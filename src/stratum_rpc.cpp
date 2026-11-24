@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 PrimoLab (primolab.dev)
+ * Part of Primo ARM Miner. Additional terms under section 7 of the GNU GPL
+ * version 3 apply to this file: see the NOTICE file.
+ */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -98,10 +104,13 @@ static bool stratum_send_rpc_result(struct stratum_ctx *sctx, json_t *id, json_t
     json_t *reply;
     bool ret;
 
-    if (!id || json_is_null(id) || !result) {
-        if (result)
-            json_decref(result);
+    if (!result)
         return false;
+    /* No id = a notification: nothing to answer, and nothing wrong with the
+     * session (a ping/get_version without an id used to be fatal). */
+    if (!id || json_is_null(id)) {
+        json_decref(result);
+        return true;
     }
 
     reply = json_object();
@@ -223,14 +232,26 @@ static void submit_id_request_reconnect(struct stratum_ctx *sctx, const char *la
     stratum_request_shutdown(sctx);
 }
 
-static bool submit_id_reserve(struct stratum_ctx *sctx, uint32_t id, double sharediff, int thread_id,
-    const char *label)
+enum submit_reserve_result { SUBMIT_RESERVED, SUBMIT_TABLE_FULL, SUBMIT_STALE };
+
+static enum submit_reserve_result submit_id_reserve(struct stratum_ctx *sctx, uint32_t id,
+    double sharediff, int thread_id, uint32_t restart_generation, const char *label)
 {
     bool stored = false;
-    time_t now = time(NULL);
+    time_t now;
     unsigned int reaped = 0;
 
     pthread_mutex_lock(&sctx->submit_lock);
+    /* A share from a session that has already ended must not take a slot:
+     * the disconnect clears the table under this lock AFTER bumping the
+     * generation, so an entry reserved here once the clear is done would
+     * belong to no session and could only age into a reaper reconnect of the
+     * healthy new one. Checked under the lock, against that ordering. */
+    if (miner_work_restart_requested(restart_generation)) {
+        pthread_mutex_unlock(&sctx->submit_lock);
+        return SUBMIT_STALE;
+    }
+    now = stratum_monotonic_seconds();   /* an NTP step must not age them */
     reaped = submit_id_reap_stale_locked(sctx, now, submit_id_timeout_seconds(sctx));
     for (int slot = 0; slot < MAX_PENDING_SUBMITS; slot++) {
         if (sctx->pending_submits[slot].used)
@@ -251,7 +272,28 @@ static bool submit_id_reserve(struct stratum_ctx *sctx, uint32_t id, double shar
         submit_id_request_reconnect(sctx, label, "timed out waiting for submit replies");
     }
 
-    return stored;
+    return stored ? SUBMIT_RESERVED : SUBMIT_TABLE_FULL;
+}
+
+/* Called by the message loop per line and per receive timeout: a submit the
+ * pool never answered must force the recovery reconnect even when no further
+ * share comes to reap it in submit_id_reserve (a slow miner, or a pool that
+ * raised the difficulty) -- otherwise a pool that keeps sending jobs but
+ * swallows submits held the session forever. Returns false when it asked
+ * for a reconnect. */
+bool stratum_check_pending_submits(struct stratum_ctx *sctx)
+{
+    unsigned int reaped;
+
+    pthread_mutex_lock(&sctx->submit_lock);
+    reaped = submit_id_reap_stale_locked(sctx, stratum_monotonic_seconds(),
+                                         submit_id_timeout_seconds(sctx));
+    pthread_mutex_unlock(&sctx->submit_lock);
+    if (reaped == 0)
+        return true;
+    applog(LOG_WARNING, "Reaped %u pending submit(s) the pool never answered", reaped);
+    submit_id_request_reconnect(sctx, "Stratum", "timed out waiting for submit replies");
+    return false;
 }
 
 static void submit_id_release(struct stratum_ctx *sctx, uint32_t id)
@@ -268,10 +310,35 @@ static void submit_id_release(struct stratum_ctx *sctx, uint32_t id)
     pthread_mutex_unlock(&sctx->submit_lock);
 }
 
-bool stratum_send_submit(struct stratum_ctx *sctx, const char *line, uint32_t submit_id, double sharediff,
-    int thread_id, const char *label)
+#ifdef PRIMO_TEST_HOOKS
+#include <unistd.h>
+/* Test-hook builds only: PRIMO_TEST_SEND_DELAY_MS=<ms> stalls every share
+ * between its reservation and the socket send, so a reconnect lands there and
+ * the send path's own session check (stratum_send_share_line) is what drops it. */
+static void test_send_delay(void)
 {
-    if (!submit_id_reserve(sctx, submit_id, sharediff, thread_id, label)) {
+    static const int ms = getenv("PRIMO_TEST_SEND_DELAY_MS") ? atoi(getenv("PRIMO_TEST_SEND_DELAY_MS")) : 0;
+    if (ms <= 0)
+        return;
+    static bool logged;   /* racy once-flag: a duplicate line is harmless */
+    if (!logged) {
+        logged = true;
+        applog(LOG_WARNING, "TEST HOOK: sends delayed %d ms", ms);
+    }
+    usleep((useconds_t)ms * 1000);
+}
+#endif
+
+bool stratum_send_submit(struct stratum_ctx *sctx, const char *line, uint32_t submit_id, double sharediff,
+    int thread_id, uint32_t restart_generation, const char *label)
+{
+    enum submit_reserve_result reserved =
+        submit_id_reserve(sctx, submit_id, sharediff, thread_id, restart_generation, label);
+    if (reserved == SUBMIT_STALE) {
+        applog(LOG_INFO, "%s share dropped: its session or job ended before it was sent", label);
+        return false;
+    }
+    if (reserved == SUBMIT_TABLE_FULL) {
         applog(LOG_WARNING,
                "%s pending submit queue is full (%d entries), dropping share submission id %u",
                label, MAX_PENDING_SUBMITS, submit_id);
@@ -279,9 +346,18 @@ bool stratum_send_submit(struct stratum_ctx *sctx, const char *line, uint32_t su
         return false;
     }
 
-    if (!stratum_send_line(sctx, line)) {
+#ifdef PRIMO_TEST_HOOKS
+    test_send_delay();
+#endif
+    enum stratum_send_result sent = stratum_send_share_line(sctx, line, restart_generation);
+    if (sent == STRATUM_SEND_STALE) {
         submit_id_release(sctx, submit_id);
-        applog(LOG_ERR, "%s stratum_send_line failed", label);
+        applog(LOG_INFO, "%s share dropped at the socket: its session or job ended before it was sent", label);
+        return false;
+    }
+    if (sent != STRATUM_SEND_OK) {
+        submit_id_release(sctx, submit_id);
+        applog(LOG_ERR, "Could not send reserved share from %s", label);
         return false;
     }
 
@@ -324,19 +400,49 @@ static bool stratum_parse_response_view(json_t *val, struct stratum_response_vie
     return true;
 }
 
-static const char *stratum_get_reject_reason(json_t *err_val)
+/* The pool's error text, made printable into buf (NULL if none). */
+static const char *stratum_get_reject_reason(json_t *err_val, char *buf, size_t buf_len)
 {
+    const char *text;
+
     if (!err_val)
         return NULL;
 
     /* Monero dialect: error is an object {"code":-1,"message":"..."} */
     if (json_is_object(err_val))
-        return json_string_value(json_object_get(err_val, "message"));
-
-    if (!json_is_array(err_val) || json_array_size(err_val) <= 1)
+        text = json_string_value(json_object_get(err_val, "message"));
+    else if (!json_is_array(err_val) || json_array_size(err_val) <= 1)
         return NULL;
+    else
+        text = json_string_value(json_array_get(err_val, 1));
+    return text ? stratum_printable(text, buf, buf_len) : NULL;
+}
 
-    return json_string_value(json_array_get(err_val, 1));
+/* A well-formed JSON object that carries neither a usable request id nor a
+ * method: nothing to correlate it with, and nothing to dispatch. Some
+ * nomp/yiimp forks and stratum proxies emit {"id":null,"result":null,
+ * "error":null} acks, or {"id":null,"error":[...]} warnings such as a rate
+ * limit notice. Treating those as a protocol failure tore the connection
+ * down (and restarted every mining thread) over a message that costs us
+ * nothing to ignore, so drop it like the uncorrelated-id path does — but
+ * surface an error text if there is one, because a pool ban warning is worth
+ * showing the user. */
+static void stratum_log_unidentified_response(json_t *val)
+{
+    char reason_buf[256];
+    const char *reason = stratum_get_reject_reason(json_object_get(val, "error"), reason_buf,
+                                                   sizeof(reason_buf));
+
+    if (reason)
+        applog(LOG_WARNING, "Pool message: %s", reason);
+
+    if (opt_debug) {
+        char *dump = json_dumps(val, JSON_COMPACT | JSON_ENCODE_ANY);
+        applog(LOG_DEBUG, "Ignoring stratum response with no usable id: %.512s%s",
+               dump ? dump : "(unprintable)",
+               (dump && strlen(dump) > 512) ? " ..." : "");
+        free(dump);
+    }
 }
 
 static bool stratum_handle_submit_response(struct stratum_ctx *sctx,
@@ -385,7 +491,9 @@ static bool stratum_handle_submit_response(struct stratum_ctx *sctx,
                    CL_GRN, CL_N, sharediff);
         } else {
             applog(LOG_WARNING, "%sRejected%s dev-fee share", CL_RED, CL_N);
-            const char *reason = stratum_get_reject_reason(response->error);
+            char reason_buf[256];
+            const char *reason = stratum_get_reject_reason(response->error, reason_buf,
+                                                           sizeof(reason_buf));
             if (reason)
                 applog(LOG_WARNING, "Reject reason: %s", reason);
         }
@@ -395,12 +503,8 @@ static bool stratum_handle_submit_response(struct stratum_ctx *sctx,
     if (result_ok) {
         miner_record_thread_share_result(thread_id, true);
         stratum_update_share_stats(sctx->pooln, true, &accepted_count, &rejected_count);
-        if (have_metadata)
-            applog(LOG_NOTICE, "%sAccepted%s share %u/%u (diff %.3f)",
-                   CL_GRN, CL_N, accepted_count, accepted_count + rejected_count, sharediff);
-        else
-            applog(LOG_NOTICE, "%sAccepted%s share %u/%u",
-                   CL_GRN, CL_N, accepted_count, accepted_count + rejected_count);
+        applog(LOG_NOTICE, "%sAccepted%s share %u/%u (diff %.3f)",
+               CL_GRN, CL_N, accepted_count, accepted_count + rejected_count, sharediff);
         return true;
     }
 
@@ -409,7 +513,8 @@ static bool stratum_handle_submit_response(struct stratum_ctx *sctx,
     applog(LOG_WARNING, "%sRejected%s share %u/%u",
            CL_RED, CL_N, accepted_count, accepted_count + rejected_count);
 
-    const char *reason = stratum_get_reject_reason(response->error);
+    char reason_buf[256];
+    const char *reason = stratum_get_reject_reason(response->error, reason_buf, sizeof(reason_buf));
     if (reason)
         applog(LOG_WARNING, "Reject reason: %s", reason);
 
@@ -436,6 +541,17 @@ static bool stratum_reconnect(struct stratum_ctx *sctx, json_t *params)
     size_t url_len;
     bool ret = false;
 
+    /* No host and no port (empty params, or nulls) = reconnect to the same
+     * server; the request used to fail the host/port check below and end
+     * the session as a protocol error (retry pause, or failover). */
+    if ((!host || !host[0]) && (!port_val || json_is_null(port_val))) {
+        applog(LOG_NOTICE, "Pool requested a reconnect to the same server");
+        sctx->reconnect_untried = true;
+        __atomic_store_n(&sctx->reconnect_requested, 1, __ATOMIC_RELEASE);
+        stratum_disconnect(sctx);
+        return true;
+    }
+
     /* Strict port parsing: atoi accepted trailing garbage ("3333junk") and
      * a plain (int) narrowing could wrap a huge JSON integer INTO the valid
      * range — a malformed redirect must be rejected, not reinterpreted. */
@@ -455,14 +571,33 @@ static bool stratum_reconnect(struct stratum_ctx *sctx, json_t *params)
         applog(LOG_ERR, "client.reconnect: missing or invalid host/port");
         goto out;
     }
+    /* A host name or an IP literal, nothing else: the host goes into the URL
+     * and every later log line that prints it (a pool could otherwise put
+     * terminal escapes or a newline there, or a '/' or '@' that changes how
+     * the URL parses). */
+    if (strlen(host) > 253 || strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                           "0123456789.-_:[]") != strlen(host)) {
+        char shown[64];
+        applog(LOG_ERR, "client.reconnect: invalid host '%s'", stratum_printable(host, shown, sizeof(shown)));
+        goto out;
+    }
+    /* Remember where the redirect came from (the first one, if they
+     * chain): a target that turns out dead must not strand the slot. */
+    if (!sctx->redirect_from && sctx->url && !(sctx->redirect_from = strdup(sctx->url)))
+        goto out;
 
-    url_len = 32 + strlen(host);
+    url_len = 34 + strlen(host);
     url = (char *)malloc(url_len);
     if (!url)
         goto out;
-    /* Preserve the transport: a TLS pool redirecting us must stay TLS. */
-    snprintf(url, url_len, "%s://%s:%d",
-             sctx->use_tls ? "stratum+ssl" : "stratum+tcp", host, port);
+    /* Preserve the transport: a TLS pool redirecting us must stay TLS. A bare
+     * IPv6 literal needs brackets, or its colons read as the port. */
+    {
+        bool bracket = strchr(host, ':') && host[0] != '[';
+        snprintf(url, url_len, "%s://%s%s%s:%d",
+                 sctx->use_tls ? "stratum+ssl" : "stratum+tcp",
+                 bracket ? "[" : "", host, bracket ? "]" : "", port);
+    }
     if (!stratum_set_url(sctx, url))
         goto out;
 
@@ -472,15 +607,15 @@ static bool stratum_reconnect(struct stratum_ctx *sctx, json_t *params)
      * session is no longer talking to (connects use sctx->url). */
     if (sctx->pooln >= 0 && sctx->pooln < num_pools) {
         struct pool_infos *pool = &pools[sctx->pooln];
-        const char *short_url = strstr(url, "://");
-        short_url = short_url ? short_url + 3 : url;
+        const char *short_url = pool_url_label(url);
         pthread_mutex_lock(&stratum_work_lock);
         snprintf(pool->url, sizeof(pool->url), "%s", url);
         snprintf(pool->short_url, sizeof(pool->short_url), "%s", short_url);
         pthread_mutex_unlock(&stratum_work_lock);
     }
 
-    applog(LOG_NOTICE, "Server requested reconnection to %s", sctx->url);
+    applog(LOG_NOTICE, "Pool requested a connection redirect to %s", pool_url_log(sctx->url).s);
+    sctx->reconnect_untried = true;
     __atomic_store_n(&sctx->reconnect_requested, 1, __ATOMIC_RELEASE);
     stratum_disconnect(sctx);
     ret = true;
@@ -490,6 +625,31 @@ out:
     return ret;
 }
 
+/* A connect to a client.reconnect target failed: go back to the URL in use
+ * before the redirect (pools[].url too, which stratum_reconnect rewrote).
+ * Returns true when it did. */
+bool stratum_revert_redirect(struct stratum_ctx *sctx)
+{
+    char *from = sctx->redirect_from;
+
+    if (!from)
+        return false;
+    sctx->redirect_from = NULL;
+    applog(LOG_WARNING, "Redirect target %s unreachable, returning to %s",
+           pool_url_log(sctx->url).s, pool_url_log(from).s);
+    if (stratum_set_url(sctx, from) && sctx->pooln >= 0 && sctx->pooln < num_pools) {
+        struct pool_infos *pool = &pools[sctx->pooln];
+        /* `from` is the configured URL and may carry user:password@. */
+        const char *short_url = pool_url_label(from);
+        pthread_mutex_lock(&stratum_work_lock);
+        snprintf(pool->url, sizeof(pool->url), "%s", from);
+        snprintf(pool->short_url, sizeof(pool->short_url), "%s", short_url);
+        pthread_mutex_unlock(&stratum_work_lock);
+    }
+    free(from);
+    return true;
+}
+
 static bool stratum_pong(struct stratum_ctx *sctx, json_t *id)
 {
     return stratum_send_rpc_string_result(sctx, id, "pong");
@@ -497,39 +657,42 @@ static bool stratum_pong(struct stratum_ctx *sctx, json_t *id)
 
 static bool stratum_show_message(struct stratum_ctx *sctx, json_t *id, json_t *params)
 {
-    json_t *val = json_array_get(params, 0);
-
-    if (val) {
-        const char *data = json_string_value(val);
-        if (data && strlen(data)) {
-            char symbol[32] = {0};
-            char job_id[128] = {0};
-            uint32_t height = 0;
-            int ss = sscanf(data, "equihash %31s block %u", symbol, &height);
-            if (height && ss > 1) {
-                bool height_updated = false;
-
-                pthread_mutex_lock(&stratum_work_lock);
-                sctx->job.height = height;
-                if (sctx->job.job_id) {
-                    snprintf(job_id, sizeof(job_id), "%s", sctx->job.job_id);
-                    height_updated = stratum_update_active_work_height_locked(sctx->pooln, job_id, height);
-                }
-                pthread_mutex_unlock(&stratum_work_lock);
-
-                if (height_updated && !opt_quiet)
-                    applog(LOG_INFO, "Updated work height: block %u, job %s", height, job_id);
-                if (opt_debug)
-                    applog(LOG_DEBUG, "Block height set to %u from: %s", height, data);
+    const char *message = json_string_value(json_array_get(params, 0));
+    if (message && message[0]) {
+        char symbol[32];
+        unsigned int height = 0;
+        if (sscanf(message, "equihash %31s block %u", symbol, &height) == 2 && height) {
+            bool updated = false;
+            char job_id[128];
+            pthread_mutex_lock(&stratum_work_lock);
+            sctx->job.height = (uint32_t)height;
+            if (sctx->job.job_id) {
+                snprintf(job_id, sizeof(job_id), "%s", sctx->job.job_id);
+                updated = stratum_update_active_work_height_locked(sctx->pooln, job_id, height);
             }
-            applog(LOG_NOTICE, "MESSAGE FROM SERVER: %s", data);
+            pthread_mutex_unlock(&stratum_work_lock);
+            if (updated && !opt_quiet)
+                applog(LOG_INFO, "Active job height is now %u", height);
+            if (opt_debug)
+                applog(LOG_DEBUG, "Pool message identifies block %u for %s", height, symbol);
         }
+        char visible[512];
+        applog(LOG_NOTICE, "Message from pool: %s", stratum_printable(message, visible, sizeof(visible)));
     }
-
     if (!id || json_is_null(id))
-        return true;
-
-    return stratum_send_rpc_bool_result(sctx, id, true);
+        return stratum_send_rpc_bool_result(sctx, id, true);
+    json_t *reply = json_object();
+    if (!reply)
+        return false;
+    if (json_object_set(reply, "id", id) != 0 ||
+        json_object_set_new(reply, "error", json_null()) != 0 ||
+        json_object_set_new(reply, "result", json_true()) != 0) {
+        json_decref(reply);
+        return false;
+    }
+    bool sent = stratum_send_json_message(sctx, reply);
+    json_decref(reply);
+    return sent;
 }
 
 static bool stratum_get_algo(struct stratum_ctx *sctx, json_t *id)
@@ -578,6 +741,26 @@ static enum stratum_message_status stratum_handle_set_target_method(const struct
 
 static enum stratum_message_status stratum_handle_set_extranonce_method(const struct stratum_method_ctx *ctx)
 {
+    /* Some pools (seen live on a production pool, 2026-10-17) answer
+     * mining.extranonce.subscribe with a set_extranonce that carries ONLY
+     * extranonce1. The extranonce2 size was already negotiated at subscribe,
+     * so keep it rather than treating the message as a fatal protocol error
+     * (which put the miner in a reconnect loop). Subscribe-time parsing
+     * stays strict. */
+    json_t *xn2_val = json_array_get(ctx->params, 1);
+    /* Not for Verus: there the size follows the new extranonce1 (they fill
+     * 32 bytes together), which stratum_parse_extranonce derives itself. */
+    bool verus = opt_algo == ALGO_VERUS || stratum_is_verus_protocol_load(ctx->sctx);
+    if (!verus && (!xn2_val || json_is_null(xn2_val)) && ctx->sctx->xnonce2_size > 0) {
+        json_t *patched = json_array();
+        bool ok = patched &&
+                  json_array_append(patched, json_array_get(ctx->params, 0)) == 0 &&
+                  json_array_append_new(patched, json_integer((json_int_t)ctx->sctx->xnonce2_size)) == 0 &&
+                  stratum_parse_extranonce(ctx->sctx, patched, 0);
+        if (patched)
+            json_decref(patched);
+        return stratum_status_from_bool(ok);
+    }
     return stratum_status_from_bool(stratum_parse_extranonce(ctx->sctx, ctx->params, 0));
 }
 
@@ -642,13 +825,15 @@ static enum stratum_message_status stratum_handle_method_value(struct stratum_ct
     if (!method)
         return STRATUM_MESSAGE_FATAL;
 
+    char shown_method[64];
     if (opt_debug)
-        applog(LOG_DEBUG, "Stratum method: %s", method);
+        applog(LOG_DEBUG, "Stratum method: %s", stratum_printable(method, shown_method, sizeof(shown_method)));
 
     handler = find_stratum_method_handler(method);
     if (!handler) {
         if (opt_debug)
-            applog(LOG_DEBUG, "unknown stratum method %s!", method);
+            applog(LOG_DEBUG, "Unrecognized Stratum method: %s",
+                   stratum_printable(method, shown_method, sizeof(shown_method)));
         if (!id || json_is_null(id))
             return STRATUM_MESSAGE_IGNORED;
         return stratum_send_rpc_error(sctx, id, -32601, "Method not found")
@@ -667,8 +852,10 @@ static enum stratum_message_status stratum_handle_response_value(struct stratum_
 {
     struct stratum_response_view response;
 
-    if (!stratum_parse_response_view(val, &response))
-        return STRATUM_MESSAGE_FATAL;
+    if (!stratum_parse_response_view(val, &response)) {
+        stratum_log_unidentified_response(val);
+        return STRATUM_MESSAGE_IGNORED;
+    }
     if (response.id < 10)
         return STRATUM_MESSAGE_IGNORED;
 
@@ -697,7 +884,7 @@ bool stratum_handle_message(struct stratum_ctx *sctx, const char *s)
     enum stratum_message_status status;
 
     if (!val) {
-        applog(LOG_ERR, "JSON decode failed(%d): %s", err.line, err.text);
+        applog(LOG_ERR, "Received invalid JSON at line %d %s", err.line, err.text);
         return false;
     }
 

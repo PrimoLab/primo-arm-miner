@@ -116,4 +116,12 @@ Use only CPUs `4-7` (`240` decimal = `0xf0` hex).
 
 Use only CPUs `0-3` (`15` decimal = `0x0f` hex).
 
-If you keep `threads: 8` but restrict the mask to only 4 CPUs, the miner will place multiple threads on the same cores and performance usually drops.
+```json
+{
+  "cpu-list": "1-7"
+}
+```
+
+Use CPUs `1-7` and leave CPU `0` to the OS (`cpu-list` takes the same format as `taskset -c`, e.g. `"0,2,4-6"`). With no `threads` key the miner starts one thread per selected CPU, 7 here.
+
+If you keep `threads: 8` but restrict the selection to only 4 CPUs, the miner will place multiple threads on the same cores and performance usually drops.
