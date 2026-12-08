@@ -28,6 +28,7 @@
 #define _GNU_SOURCE 1
 #endif
 #include <sched.h>
+#include "sched_compat.h"
 #include <sha256_neon.h>
 #include <byteorder.h>
 #include <string.h>

@@ -26,6 +26,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include "sched_compat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -151,7 +152,9 @@ static void rx_init_dataset_mt(void)
                 /* Low priority: init saturates every core for ~14 s (and recurs
                  * on each ~2.8-day re-key) — keep the UI/stratum threads live.
                  * Costs nothing on an otherwise idle system. Best-effort. */
+#if defined(__linux__)
                 setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
                 randomx_init_dataset(g_dataset, g_cache, start, count);
             });
         } catch (const std::system_error &) {

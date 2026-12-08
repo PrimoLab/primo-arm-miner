@@ -15,6 +15,7 @@
 
 #include <getopt.h>
 #include <sched.h>
+#include "sched_compat.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <ctype.h>
