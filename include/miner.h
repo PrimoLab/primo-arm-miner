@@ -31,6 +31,9 @@ extern "C" {
 #include <jansson.h>
 #include <pthread.h>
 
+/* cpu_set_t and the sched_*affinity family on hosts without them (macOS). */
+#include "sched_compat.h"
+
 // Version
 #define PACKAGE_NAME "primo-arm-miner"
 #define PACKAGE_VERSION "1.1.1"

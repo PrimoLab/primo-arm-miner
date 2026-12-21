@@ -9,14 +9,16 @@
  * for the per-core A/B of the current kernel (PRIMO_SHA256D_REF=1 selects it).
  * Uses the K256_asm table of sha256_ce_asm.S. Full 8-word output.
  */
+#include "asm_compat.h"
+
     .arch armv8.2-a+crypto
 
     .text
     .balign 64
-    .global sha256d_dual_asm_ref
-    .type sha256d_dual_asm_ref, %function
+    .global C_SYM(sha256d_dual_asm_ref)
+    FUNC_TYPE(C_SYM(sha256d_dual_asm_ref))
 
-sha256d_dual_asm_ref:
+C_SYM(sha256d_dual_asm_ref):
     /*
      * Register allocation:
      *
@@ -52,10 +54,8 @@ sha256d_dual_asm_ref:
 
     /* Load permanent values */
     ld1     {v24.4s, v25.4s}, [x0]          /* midstate */
-    adrp    x7, K256_asm
-    add     x7, x7, :lo12:K256_asm
-    adrp    x8, H256_INIT_asm
-    add     x8, x8, :lo12:H256_INIT_asm
+    adr_page x7, K256_asm
+    adr_page x8, H256_INIT_asm
     ld1     {v26.4s, v27.4s}, [x8]          /* H256_INIT */
     ld1     {v28.4s, v29.4s}, [x2]          /* W2_pad */
 
@@ -737,9 +737,9 @@ sha256d_dual_asm_ref:
 
     ret
 
-    .size sha256d_dual_asm_ref, . - sha256d_dual_asm_ref
+    ASM_SIZE(C_SYM(sha256d_dual_asm_ref))
 
 
 
     /* GNU stack note: no executable stack needed */
-    .section .note.GNU-stack,"",@progbits
+    GNU_STACK_NOTE

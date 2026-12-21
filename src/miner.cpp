@@ -18,6 +18,7 @@
 #include <sched.h>
 #include <fcntl.h>
 #include <poll.h>
+#include "sched_compat.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1161,7 +1162,11 @@ void miner_configure_current_thread(struct thr_info *thread_ctx)
          * harness reads them). */
         char name[16];
         snprintf(name, sizeof(name), "miner/%d", thread_id);
+#if defined(__APPLE__)
+        pthread_setname_np(name);   /* macOS names only the calling thread */
+#else
         pthread_setname_np(pthread_self(), name);
+#endif
         pthread_mutex_lock(&g_topology_lock);
         g_thread_ideal_cpu[thread_id] = miner_cpuset_is_dynamic()
             ? compute_ideal_cpu_in(thread_id, &allowed)
@@ -2881,6 +2886,9 @@ extern "C" __attribute__((used, noinline, aligned(4096))) void primo_hot_anchor(
 // both on code those cores never changed.
 // If scanhash_verus ever outgrows its page run, the anchor just moves to the
 // next page and the offsets still hold.
+#if defined(__ELF__)
+// ELF only: the lld order file is a Linux/Android link step, and this is ELF
+// assembler syntax.
 __asm__(".section .text.primo_hot_entries_anchor,\"ax\",@progbits\n"
         ".globl primo_hot_entries_anchor\n"
         ".type primo_hot_entries_anchor,@function\n"
@@ -2889,3 +2897,4 @@ __asm__(".section .text.primo_hot_entries_anchor,\"ax\",@progbits\n"
         ".skip 0xc60\n"
         ".size primo_hot_entries_anchor, 0xc60\n"
         ".text\n");
+#endif

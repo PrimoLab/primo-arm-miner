@@ -45,6 +45,8 @@
  * (the raw big-endian state words, what the prefilter reads); nothing stored.
  */
 
+#include "asm_compat.h"
+
     .arch armv8.2-a+crypto
 
 /* Two builds of this file (2026-10-24): SHA256D_PRE=1 (default, this TU)
@@ -59,9 +61,9 @@
 #define SHA256D_PRE 1
 #endif
 #if SHA256D_PRE
-#define SHA256D_SYM(name) name
+#define SHA256D_SYM(name) C_SYM(name)
 #else
-#define SHA256D_SYM(name) name##_nopre
+#define SHA256D_SYM(name) C_SYM(name##_nopre)
 #endif
 
 /* One pair: nonce A in w3, nonce B in w4, permanent values in v24-v29, K in x7.
@@ -746,7 +748,7 @@
     .text
     .balign 64
     .global SHA256D_SYM(sha256d_dual_asm)
-    .type SHA256D_SYM(sha256d_dual_asm), %function
+    FUNC_TYPE(SHA256D_SYM(sha256d_dual_asm))
 
 SHA256D_SYM(sha256d_dual_asm):
     /*
@@ -776,10 +778,8 @@ SHA256D_SYM(sha256d_dual_asm):
 
     /* Load permanent values */
     ld1     {v24.4s, v25.4s}, [x0]          /* midstate */
-    adrp    x7, K256_asm
-    add     x7, x7, :lo12:K256_asm
-    adrp    x8, H256_INIT_asm
-    add     x8, x8, :lo12:H256_INIT_asm
+    adr_page x7, K256_asm
+    adr_page x8, H256_INIT_asm
     ld1     {v26.4s, v27.4s}, [x8]          /* H256_INIT */
 #if SHA256D_PRE
     ld1     {v28.4s, v29.4s}, [x2]          /* pre: state after rounds 0-3, nonce 0 */
@@ -798,7 +798,7 @@ SHA256D_SYM(sha256d_dual_asm):
 
     ret
 
-    .size SHA256D_SYM(sha256d_dual_asm), . - SHA256D_SYM(sha256d_dual_asm)
+    ASM_SIZE(SHA256D_SYM(sha256d_dual_asm))
 
 
 /*
@@ -818,13 +818,11 @@ SHA256D_SYM(sha256d_dual_asm):
  */
     .balign 64
     .global SHA256D_SYM(sha256d_scan_asm)
-    .type SHA256D_SYM(sha256d_scan_asm), %function
+    FUNC_TYPE(SHA256D_SYM(sha256d_scan_asm))
 SHA256D_SYM(sha256d_scan_asm):
     ld1     {v24.4s, v25.4s}, [x0]          /* midstate */
-    adrp    x7, K256_asm
-    add     x7, x7, :lo12:K256_asm
-    adrp    x8, H256_INIT_asm
-    add     x8, x8, :lo12:H256_INIT_asm
+    adr_page x7, K256_asm
+    adr_page x8, H256_INIT_asm
     ld1     {v26.4s, v27.4s}, [x8]          /* H256_INIT */
 #if SHA256D_PRE
     ld1     {v28.4s, v29.4s}, [x2]          /* pre: state after rounds 0-3, nonce 0 */
@@ -855,18 +853,18 @@ SHA256D_SYM(sha256d_scan_asm):
     mov     w0, w12
     ret
 
-    .size SHA256D_SYM(sha256d_scan_asm), . - SHA256D_SYM(sha256d_scan_asm)
+    ASM_SIZE(SHA256D_SYM(sha256d_scan_asm))
 
 
 /*
  * Data tables
  */
 #if SHA256D_PRE
-    .section .rodata
+    RODATA_SECTION
     .balign 64
 
     .global K256_asm
-    .type K256_asm, %object
+    OBJ_TYPE(K256_asm)
 K256_asm:
     .word 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5  /* rounds 0-3   */
     .word 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5  /* rounds 4-7   */
@@ -891,15 +889,15 @@ K256_asm:
     .word 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf3f4  /* p1 rounds 12-15 (272) */
     .word 0x5807aa98, 0x12835b01, 0x243185be, 0x550c7dc3  /* p2 rounds 8-11  (288) */
     .word 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf274  /* p2 rounds 12-15 (304) */
-    .size K256_asm, . - K256_asm
+    ASM_SIZE(K256_asm)
 
     .global H256_INIT_asm
-    .type H256_INIT_asm, %object
+    OBJ_TYPE(H256_INIT_asm)
 H256_INIT_asm:
     .word 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
     .word 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    .size H256_INIT_asm, . - H256_INIT_asm
+    ASM_SIZE(H256_INIT_asm)
 
     /* GNU stack note: no executable stack needed */
 #endif /* SHA256D_PRE: the tables */
-    .section .note.GNU-stack,"",@progbits
+    GNU_STACK_NOTE
