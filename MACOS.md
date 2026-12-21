@@ -126,6 +126,43 @@ Overrides, same as on Linux:
   correct for Apple Silicon — both P- and E-cores are out-of-order, unlike
   RK3588's in-order Cortex-A55 "LITTLE" cores).
 
+### 64-lane CLHash (VerusCoin v1.3.0-3)
+
+VerusCoin v1.3.0-3 rewrote its daemon's built-in miner to hash 64 nonces per
+thread at once (`mine_verus_v2_lanes`): each round it groups the nonces by
+which CLHash case they take next and runs each group through one case, so the
+data-dependent branch stops mispredicting and the 64 independent chains
+overlap. macOS builds carry that scheduler in `src/algorithm/verus_lanes.cpp`
+and use it ahead of the fused x2 path. It is not built for Linux/Android.
+
+Each in-flight nonce mutates its own copy of the 8.8 KB key, about 570 KB per
+thread. Apple's large caches hold that; a Cortex-A76 does not. Measured,
+VerusHash 2.3:
+
+| Machine | Threads | Fused x2 | 64 lanes | Δ |
+|---|---|---|---|---|
+| Apple M1 (Mac mini) | 1 | 1.72 MH/s | 2.85 MH/s | +66% |
+| Apple M1 (Mac mini) | 6 | 8.50 MH/s | 12.24 MH/s | +44% |
+| Apple M1 (Mac mini) | 8 | 9.55 MH/s | 13.31 MH/s | +39% |
+| Raspberry Pi 5 (A76) | 4 | 5.30 MH/s | 1.46 MH/s (4.17 at 32 lanes) | −21% at best |
+
+(The M1 1- and 8-thread and Pi 5 figures are VerusCoin's code in a standalone
+harness; the 6-thread figure is this build's `--benchmark`.) A live run
+against a solo pool at 6 threads held 12.0 MH/s with 182 of 182 shares
+accepted.
+
+Every lane's word 7 goes through the same prefilter as the x2 path, and every
+candidate is re-hashed with the exact CLHash in `try_record_share` before it
+becomes a share, so a fault in the lane code can cost hashrate but cannot
+submit a wrong share. To check every lane against that exact hash:
+
+```bash
+VERUS_LANES_SELFTEST=1 ./primo-arm-miner --algo=verus --benchmark --threads=8
+```
+
+`VERUS_X2_SELFTEST=1` (and so `tests/run_tests.sh`) runs the same check.
+`VERUS_LANES=0` turns the lane path off and goes back to fused x2.
+
 ## Known limitations
 
 - **The RandomX huge-pages hint names Linux's `vm.nr_hugepages`**, which

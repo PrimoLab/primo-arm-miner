@@ -76,6 +76,13 @@ upstream ancestry, whose notices must be preserved in redistribution:
    flow): Copyright (c) 2018 Michael Toutonghi and Copyright (c) 2018,
    2023 The Verus Developers (MIT License; text retained at
    LICENSES/MIT-VerusHash.txt).
+ - 64-lane CLHash scheduler (src/algorithm/verus_lanes.cpp, macOS builds
+   only): from VerusCoin v1.3.0-3, src/crypto/verus_clhash.cpp, Copyright
+   (c) 2018 Michael Toutonghi and Copyright (c) 2018-2025 The VerusCoin
+   developers (Apache License 2.0; text retained at LICENSES/Apache-2.0.txt).
+   Its SSE intrinsics are mapped to NEON by sse2neon
+   (third_party/sse2neon/sse2neon.h), Copyright (c) 2015-2024 SSE2NEON
+   Contributors (MIT License; text retained at LICENSES/MIT-sse2neon.txt).
 
 Third-party copyright and license notices that remain in specific files,
 such as src/algorithm/scrypt.h (Colin Percival, BSD 2-clause; text retained
