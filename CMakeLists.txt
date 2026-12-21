@@ -196,6 +196,14 @@ if(PRIMO_RANDOMX)
     set(CMAKE_CXX_FLAGS "${_primo_saved_cxx_flags}")
 endif()
 
+# Apple Silicon: the 64-lane VerusHash scheduler (verus_lanes.cpp). Not built
+# for Linux/Android, whose Cortex cores measured slower with it.
+if(APPLE)
+    list(APPEND SOURCES src/algorithm/verus_lanes.cpp)
+    set_source_files_properties(src/algorithm/verus_lanes.cpp
+        PROPERTIES COMPILE_OPTIONS "-mtune=apple-m1;-Wno-unused-function")
+endif()
+
 # Executable
 add_executable(primo-arm-miner ${SOURCES})
 

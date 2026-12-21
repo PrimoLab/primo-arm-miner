@@ -22,6 +22,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <atomic>
+#endif
+
 #define VERUS_KEY_SIZE 8832
 #define VERUS_KEY_SIZE128 552
 #define VERUS_CLHASH_MUT_SLOTS 32
@@ -372,6 +376,26 @@ static bool verus_use_asm_for_current_cpu(void)
 	 */
 	return true;
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+/* 64-lane CLHash scheduler from VerusCoin v1.3.0-3 (verus_lanes.cpp). */
+extern "C" uint32_t verus_lanes_max(void);
+extern "C" bool verus_lanes_hash_word7(const uint8_t *blockhash_half, const uint8_t *nonce_tmpl,
+	uint32_t counter, uint32_t count, const void *key, bool v2_3, uint32_t *word7);
+
+/* Apple Silicon only, and on by default there: its large caches hold the
+ * ~570 KB of per-thread lane keys. Measured on an M1 (8 threads, VerusHash
+ * 2.3): 13.3 MH/s against the fused x2's 9.6 MH/s. Cortex cores lose (a
+ * Raspberry Pi 5's A76 runs it at 4.2 against 5.3 MH/s), so it is not built
+ * for them. VERUS_LANES=0/1 forces. */
+static bool verus_use_lanes(void)
+{
+	const char *e = getenv("VERUS_LANES");
+	if (e && e[0])
+		return e[0] != '0';
+	return true;
+}
+#endif
 
 static void generate_cl_key(unsigned char *seed_bytes_32, verus_vec128_t *key_buffer)
 {
@@ -1008,6 +1032,62 @@ int scanhash_verus(int thr_id, struct work *work, uint32_t max_hashes, unsigned 
 		             : CLHASH_X2_SYM(verusclhash_port2_2_x2_native_asm))
 		: (use_fused ? CLHASH_X2_SYM(verusclhash_port2_2_x2f_native_noasm)
 		             : CLHASH_X2_SYM(verusclhash_port2_2_x2_native_noasm));
+
+#if defined(__APPLE__) && defined(__aarch64__)
+	/* 64-lane path (Apple Silicon): hash nonce_buf .. nonce_buf+63 of the job
+	 * in one go, then hand each lane's word 7 to try_record_share, which
+	 * re-hashes any candidate with the exact CLHash before it becomes a
+	 * share. A remainder under 64 falls through to the x2/x1 loops below.
+	 * VERUS_LANES_SELFTEST=1 (or VERUS_X2_SELFTEST=1) checks every lane
+	 * against that exact hash. */
+	if (verus_use_lanes()) {
+		const uint32_t lanes_max = verus_lanes_max();
+		const char *lanes_st_env = getenv("VERUS_LANES_SELFTEST");
+		/* VERUS_X2_SELFTEST covers this path too: it is meant to check
+		 * whichever path hashes, and here that is this one. */
+		const bool lanes_selftest = (lanes_st_env && lanes_st_env[0] == '1') || x2_selftest;
+		static std::atomic<bool> lanes_selftest_announced{false};
+		if (lanes_selftest && !lanes_selftest_announced.exchange(true))
+			applog(LOG_WARNING, "VERUS_LANES_SELFTEST: checking every lane against the exact hash (slow)");
+		uint32_t word7[64];
+		while (scanned_hashes + lanes_max <= max_hashes &&
+		       !miner_work_restart_requested(work->restart_generation) &&
+		       !miner_should_abort()) {
+			if (!verus_lanes_hash_word7(blockhash_half, nonce_space, nonce_buf, lanes_max,
+			                            key_pristine, v23, word7))
+				break;
+			scanned_hashes += lanes_max;
+
+			bool found = false;
+			for (uint32_t lane = 0; lane < lanes_max; lane++) {
+				const uint32_t n = nonce_buf + lane;
+				if (lanes_selftest) {
+					alignas(16) uint8_t scratch[kHashStateBytes];
+					alignas(16) uint32_t ref_hash[8] = { 0 };
+					memcpy(&nonce_space[11], &n, 4);
+					memcpy(scratch, blockhash_half, kHashStateBytes);
+					compute_verus_hash_exact(v23, (unsigned char *)ref_hash, scratch, nonce_space,
+						key_buffer, mutated_slots, mirrored_slots, preserved_values,
+						preserved_values_mirror, key_pristine);
+					if (ref_hash[7] != word7[lane]) {
+						applog(LOG_ERR, "VERUS_LANES selftest FAILED (nonce 0x%08x: %08x vs %08x)",
+						       n, word7[lane], ref_hash[7]);
+						abort();
+					}
+				}
+				if (word7[lane] > target_word_high)
+					continue;
+				memcpy(&nonce_space[11], &n, 4);  /* unaligned: see the x2 note */
+				candidate_hash[7] = word7[lane];
+				if (try_record_share(candidate_hash, nonce_space))
+					found = true;
+			}
+			nonce_buf += lanes_max;
+			if (found)
+				goto out;
+		}
+	}
+#endif
 
 	if (use_x2) {
 		if (x2_selftest)
